@@ -8,9 +8,8 @@ $ via web open example.com
 ok t1 "Example Domain" https://example.com/
 $ via web snap
 t1 "Example Domain" https://example.com/
-e1 heading "Example Domain"
-e2 link "Learn more"
-$ via web click e2
+e1 link "Learn more"
+$ via web click e1
 ok nav "Example Domains" https://www.iana.org/help/example-domains
 ```
 
@@ -25,7 +24,7 @@ cargo install --git https://github.com/taituo/via
 via web open example.com
 ```
 
-You need Rust and Chrome or Chromium. [Rex](https://www.superlogical.com/rex) is
+Runs on macOS and Linux. You need Rust and Chrome or Chromium. [Rex](https://www.superlogical.com/rex) is
 optional: it adds remote hosts, terminals and the side pane. Version 0.1 is
 young, and commands may still change.
 
