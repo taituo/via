@@ -163,7 +163,7 @@ async fn client(mut c: TcpStream, gate: Arc<Gate>, page: Arc<str>) {
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\
          Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-         img-src data:; connect-src ws://{}; frame-src http: https:; frame-ancestors 'none'\r\n\r\n{body}",
+         img-src data:; connect-src data: ws://{}; frame-src http: https:; frame-ancestors 'none'\r\n\r\n{body}",
         body.len(),
         gate.host
     );
@@ -201,7 +201,7 @@ async fn join(ws: tokio_tungstenite::WebSocketStream<TcpStream>) {
     let (mut tx, mut rx) = ws.split();
     let (r, mut w) = d.into_split();
     let mut lines = BufReader::new(r).lines();
-    let first = [json!({"op": "watch"}), json!({"op": "focus", "on": null, "light": false})];
+    let first = [json!({"op": "watch"}), json!({"op": "focus", "on": null, "light": false, "smooth": true})];
     for l in first {
         if w.write_all(format!("{l}\n").as_bytes()).await.is_err() {
             return;

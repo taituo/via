@@ -28,7 +28,13 @@ pub enum Request {
     Watch,
     /// Sent on a watch connection: whose page to show. `None` follows the latest activity.
     /// With `light`, frames hold the page's outline instead of a picture.
-    Focus { on: Option<(String, String)>, light: bool },
+    /// A `smooth` watcher takes every picture the browser can give; others get a few in a second.
+    Focus {
+        on: Option<(String, String)>,
+        light: bool,
+        #[serde(default)]
+        smooth: bool,
+    },
     Stop,
 }
 

@@ -216,6 +216,9 @@ impl Daemon {
             }
         });
         let mut rx = self.events.subscribe();
+        let mut smooth = Smooth(false);
+        // For a watcher that isn't smooth: when the last picture went out, and the one that waits.
+        let (mut sent, mut held) = (Instant::now(), None::<String>);
         let mut first: Vec<Event> = lock(&self.history).iter().cloned().map(Event::Entry).collect();
         first.push(Event::Targets { list: self.targets() });
         for e in first {
@@ -229,7 +232,8 @@ impl Daemon {
             tokio::select! {
                 l = lines.next_line() => match l {
                     Ok(Some(l)) => match serde_json::from_str(&l) {
-                        Ok(Request::Focus { on, light }) => {
+                        Ok(Request::Focus { on, light, smooth: s }) => {
+                            smooth.set(s);
                             self.light.store(light, Ordering::Relaxed);
                             *lock(&self.focus) = on;
                             lock(&self.last_picture).clear();
@@ -241,8 +245,21 @@ impl Daemon {
                     },
                     _ => return,
                 },
+                _ = tokio::time::sleep_until((sent + THIN).into()), if held.is_some() => {
+                    let e = held.take().unwrap_or_default();
+                    sent = Instant::now();
+                    if w.write_all(e.as_bytes()).await.is_err() { return }
+                },
                 e = rx.recv() => match e {
-                    Ok(e) => if w.write_all(e.as_bytes()).await.is_err() { return },
+                    Ok(e) if !smooth.0 && e.starts_with("{\"ev\":\"frame\"") && sent.elapsed() < THIN => held = Some(e.to_string()),
+                    Ok(e) => {
+                        if e.starts_with("{\"ev\":\"frame\"") {
+                            (sent, held) = (Instant::now(), None);
+                        }
+                        if w.write_all(e.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => return,
                 },
@@ -409,8 +426,32 @@ impl Daemon {
             }
             let (tab, url, title) = (i.tab, short_url(&i.url), i.title);
             self.send(&Event::Frame(Frame { target, agent, tab, url, title, jpeg, outline }));
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if crate::browser::SMOOTH.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
+    }
+}
+
+/// The least time between two pictures for a watcher that isn't smooth.
+const THIN: Duration = Duration::from_millis(250);
+
+/// Counts a smooth watcher for as long as it is connected.
+struct Smooth(bool);
+
+impl Smooth {
+    fn set(&mut self, on: bool) {
+        if on != self.0 {
+            self.0 = on;
+            let n = &crate::browser::SMOOTH;
+            if on { n.fetch_add(1, Ordering::Relaxed) } else { n.fetch_sub(1, Ordering::Relaxed) };
+        }
+    }
+}
+
+impl Drop for Smooth {
+    fn drop(&mut self) {
+        self.set(false);
     }
 }
 

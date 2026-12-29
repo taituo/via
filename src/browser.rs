@@ -6,6 +6,7 @@ use crate::proto::{AgentInfo, FileOut, Hand};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::sleep;
@@ -55,6 +56,7 @@ struct Cast {
 
 /// How long the browser waits for the answer to a picture, which sets its pace. It has about three on
 /// the way at a time. What an agent does shows at once, and a page that keeps moving slows down.
+pub static SMOOTH: AtomicUsize = AtomicUsize::new(0); // watchers that want every picture
 const QUICK: Duration = Duration::from_millis(40);
 const STEADY: Duration = Duration::from_millis(500);
 
@@ -563,6 +565,9 @@ impl Browser {
             c.burst = (if c.burst.0 >= 6 && c.burst.1.elapsed() < Duration::from_secs(2) { 6 } else { 0 }, Instant::now());
         }
         c.burst.0 += 1;
+        if SMOOTH.load(Ordering::Relaxed) > 0 {
+            return Some(Duration::ZERO);
+        }
         Some(if c.burst.0 > 6 { STEADY } else { QUICK })
     }
 
