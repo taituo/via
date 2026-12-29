@@ -32,7 +32,7 @@ struct Daemon {
     focus: Mutex<Option<(String, String)>>,
     light: AtomicBool,
     /// Wakes the picture loop when something happened or a watcher arrived.
-    fresh: Notify,
+    fresh: Arc<Notify>,
     last_picture: Mutex<String>,
     stop: Notify,
     /// Runs in progress, with what stops them.
@@ -59,7 +59,7 @@ pub async fn serve() -> Result<(), String> {
         latest: Mutex::default(),
         focus: Mutex::default(),
         light: AtomicBool::new(false),
-        fresh: Notify::new(),
+        fresh: Arc::default(),
         last_picture: Mutex::default(),
         stop: Notify::new(),
         runs: Mutex::default(),
@@ -246,7 +246,7 @@ impl Daemon {
         *b = None;
         *lock(&slot.shown) = ("starting".into(), None);
         self.send(&Event::Targets { list: self.targets() });
-        let r = Driver::start(name, t).await;
+        let r = Driver::start(name, t, &self.fresh).await;
         *lock(&slot.shown) = match &r {
             Ok(b) => ("up".into(), Some(b.clone())),
             Err(_) => ("off".into(), None),
@@ -349,6 +349,11 @@ impl Daemon {
         loop {
             let _ = tokio::time::timeout(Duration::from_millis(900), self.fresh.notified()).await;
             if self.events.receiver_count() == 0 {
+                // Nobody watches, so no browser has to send pictures.
+                let up: Vec<_> = lock(&self.slots).values().filter_map(|s| lock(&s.shown).1.clone()).collect();
+                for d in up {
+                    d.rest().await;
+                }
                 continue;
             }
             let on = lock(&self.focus).clone().or_else(|| lock(&self.latest).clone());
@@ -367,6 +372,7 @@ impl Daemon {
             }
             let (tab, url, title) = (i.tab, short_url(&i.url), i.title);
             self.send(&Event::Frame(Frame { target, agent, tab, url, title, jpeg, outline }));
+            tokio::time::sleep(Duration::from_millis(220)).await;
         }
     }
 }

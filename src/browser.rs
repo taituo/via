@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::sleep;
 
 const PAGE_JS: &str = include_str!("page.js");
@@ -38,8 +38,22 @@ pub struct Browser {
     agents: Mutex<HashMap<String, Agent>>,
     /// Lets each agent run one command at a time.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The tab that sends pictures of itself, and its latest one.
+    cast: Mutex<Option<Cast>>,
+    /// Tells the daemon that there is a new picture.
+    fresh: Arc<Notify>,
     _tunnel: Option<tokio::process::Child>,
 }
+
+struct Cast {
+    session: String,
+    jpeg: String,
+    at: Instant,
+}
+
+/// How long the browser waits for the answer to a picture. It has about three on the way at a time, so
+/// a moving page gives some four pictures a second.
+const FRAME: Duration = Duration::from_millis(700);
 
 #[derive(Default)]
 struct Agent {
@@ -73,7 +87,7 @@ impl From<String> for Out {
 type Res<T> = Result<T, String>;
 
 impl Browser {
-    pub async fn connect(name: &str, t: &Target) -> Res<Arc<Browser>> {
+    pub async fn connect(name: &str, t: &Target, fresh: Arc<Notify>) -> Res<Arc<Browser>> {
         let link = host::connect(name, t).await?;
         let (cdp, events) = Cdp::connect(link.io, &link.path).await?;
         let v = cdp.call("", "Browser.getVersion", json!({})).await?;
@@ -87,6 +101,8 @@ impl Browser {
             limit: t.limit(),
             agents: Mutex::default(),
             turns: Mutex::default(),
+            cast: Mutex::default(),
+            fresh,
             _tunnel: link.tunnel,
         });
         tokio::spawn(listen(Arc::downgrade(&b), events));
@@ -510,12 +526,45 @@ impl Browser {
         Ok((AgentInfo { name: agent.into(), tab: t.name, tabs: 0, url: t.url, title: t.title }, text))
     }
 
+    fn keep_frame(&self, session: &str, jpeg: &str) -> bool {
+        let mut g = lock(&self.cast);
+        let Some(c) = g.as_mut().filter(|c| c.session == session) else { return false };
+        (c.jpeg, c.at) = (jpeg.into(), Instant::now());
+        true
+    }
+
+    pub async fn stop_cast(&self) {
+        let old = lock(&self.cast).take();
+        if let Some(c) = old {
+            let _ = self.cdp.call(&c.session, "Page.stopScreencast", json!({})).await;
+        }
+    }
+
     /// A picture of the agent's current tab, for the overview.
     pub async fn picture(&self, agent: &str) -> Res<(AgentInfo, String)> {
         let t = self.tab(agent)?;
-        let p = json!({"format": "jpeg", "quality": 70, "optimizeForSpeed": true});
-        let r = self.cdp.call(&t.session, "Page.captureScreenshot", p).await?;
-        let data = r["data"].as_str().ok_or("no picture")?.to_string();
+        // The browser sends a picture when the page changes. A page that holds still costs nothing, but
+        // a picture that is old is checked now and then, in case a change went unnoticed.
+        let sent = lock(&self.cast)
+            .as_ref()
+            .filter(|c| c.session == t.session)
+            .map(|c| (c.at.elapsed() < Duration::from_secs(5)).then(|| c.jpeg.clone()));
+        let data = match sent {
+            Some(Some(jpeg)) => jpeg,
+            known => {
+                if known.is_none() {
+                    self.stop_cast().await;
+                    *lock(&self.cast) = Some(Cast { session: t.session.clone(), jpeg: String::new(), at: Instant::now() });
+                    let p = json!({"format": "jpeg", "quality": 75, "maxWidth": 1600, "maxHeight": 1600});
+                    self.cdp.call(&t.session, "Page.startScreencast", p).await?;
+                }
+                let p = json!({"format": "jpeg", "quality": 75, "optimizeForSpeed": true});
+                let r = self.cdp.call(&t.session, "Page.captureScreenshot", p).await?;
+                let data = r["data"].as_str().ok_or("no picture")?.to_string();
+                self.keep_frame(&t.session, &data);
+                data
+            }
+        };
         Ok((AgentInfo { name: agent.into(), tab: t.name, tabs: 0, url: t.url, title: t.title }, data))
     }
 }
@@ -526,6 +575,18 @@ async fn listen(b: std::sync::Weak<Browser>, mut events: mpsc::UnboundedReceiver
         let Some(b) = b.upgrade() else { return };
         let p = e["params"].clone();
         match e["method"].as_str().unwrap_or("") {
+            "Page.screencastFrame" => {
+                let session = e["sessionId"].as_str().unwrap_or("").to_string();
+                if b.keep_frame(&session, p["data"].as_str().unwrap_or("")) {
+                    b.fresh.notify_one();
+                    // The browser waits for this answer before the next picture, which sets the pace.
+                    tokio::spawn(async move {
+                        sleep(FRAME).await;
+                        let p = json!({"sessionId": p["sessionId"]});
+                        b.cdp.call(&session, "Page.screencastFrameAck", p).await
+                    });
+                }
+            }
             // An open dialog stops the page, so none may stay open.
             "Page.javascriptDialogOpening" => {
                 let session = e["sessionId"].as_str().unwrap_or("").to_string();

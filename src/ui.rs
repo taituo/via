@@ -9,9 +9,9 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const fn rgb(v: u32) -> Color {
@@ -44,6 +44,17 @@ pub struct State {
     /// How many rows the activity list is scrolled back from the newest.
     back: usize,
     now: i64,
+    /// The size of a cell in pixels, in a terminal that can show real pictures.
+    cell: Option<(u32, u32)>,
+    /// Where the last draw left room for the picture.
+    spot: std::cell::Cell<Option<Rect>>,
+    /// Gives the page the whole pane.
+    big: bool,
+    /// Counts pictures, so that only new ones are sent to the terminal.
+    count: u64,
+    /// When the latest picture came, and whether another one came just before it.
+    came: Option<Instant>,
+    moving: bool,
 }
 
 enum Msg {
@@ -74,6 +85,7 @@ pub fn run(light: bool) -> Result<(), String> {
         }
         let _ = t.send(Msg::Gone);
     });
+    let cell = crate::kitty::ask();
     let mut term = ratatui::try_init().map_err(|e| e.to_string())?;
     let _ = execute!(std::io::stdout(), event::EnableMouseCapture);
     std::thread::spawn(move || {
@@ -83,15 +95,29 @@ pub fn run(light: bool) -> Result<(), String> {
             }
         }
     });
-    let mut st = State { light, ..Default::default() };
+    let mut st = State { light, cell, ..Default::default() };
+    let mut shown = None;
     let r = loop {
         st.now = chrono::Utc::now().timestamp_millis();
         if let Err(e) = term.draw(|f| draw(f.buffer_mut(), &st)) {
             break Err(e.to_string());
         }
+        // A moving page gets light pictures, and a sharp one as soon as it rests.
+        if st.moving && st.came.is_some_and(|t| t.elapsed() > Duration::from_millis(500)) {
+            st.moving = false;
+        }
+        let want = st.spot.take().map(|r| (st.count, r, st.moving));
+        if want != shown {
+            let out = match (&want, &st.frame) {
+                (Some((_, r, light)), Some((_, img))) => crate::kitty::show(img, *r, st.cell.unwrap_or((8, 16)), *light),
+                _ => crate::kitty::clear(),
+            };
+            let _ = std::io::stdout().write_all(out.as_bytes()).and_then(|()| std::io::stdout().flush());
+            shown = want;
+        }
         // Wakes up on its own to move the clock and the spinners.
         let busy = st.entries.iter().rev().take(20).any(|e| e.status == Status::Run);
-        let first = match rx.recv_timeout(Duration::from_millis(if busy { 100 } else { 1000 })) {
+        let first = match rx.recv_timeout(Duration::from_millis(if busy { 100 } else if st.moving { 250 } else { 1000 })) {
             Ok(m) => m,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => break Ok(()),
@@ -107,6 +133,9 @@ pub fn run(light: bool) -> Result<(), String> {
                         let _ = crate::send(&mut sock, &Request::Halt { run: r.id });
                     }
                     let old = (st.focus.clone(), st.light);
+                    if matches!(t, Term::Resize(..)) {
+                        shown = None; // the terminal was cleared
+                    }
                     if st.input(&t) {
                         end = Some(Ok(()));
                     }
@@ -120,6 +149,9 @@ pub fn run(light: bool) -> Result<(), String> {
             break r;
         }
     };
+    if st.cell.is_some() {
+        let _ = std::io::stdout().write_all(crate::kitty::clear().as_bytes());
+    }
     let _ = execute!(std::io::stdout(), event::DisableMouseCapture);
     ratatui::restore();
     r
@@ -144,6 +176,9 @@ impl State {
             }
             Event::Targets { list } => self.targets = list,
             Event::Frame(mut f) => {
+                self.count += 1;
+                self.moving = self.came.is_some_and(|t| t.elapsed() < Duration::from_millis(700));
+                self.came = Some(Instant::now());
                 if !f.outline.is_empty() {
                     self.frame = Some((f, RgbImage::default()));
                     return;
@@ -185,6 +220,7 @@ impl State {
                 KeyCode::PageDown => self.back = self.back.saturating_sub(10),
                 KeyCode::Char('G') | KeyCode::End => self.back = 0,
                 KeyCode::Char('f') | KeyCode::Esc => self.focus = None,
+                KeyCode::Char('z') => self.big = !self.big,
                 KeyCode::Char('v') => self.light = !self.light,
                 KeyCode::Tab => self.step(true),
                 KeyCode::BackTab => self.step(false),
@@ -295,13 +331,15 @@ pub fn draw(b: &mut Buffer, s: &State) {
     let keys = if s.run().is_some_and(|r| r.status == Status::Run) {
         " x stop the run  tab agent  f follow  v picture/text  j/k scroll  q quit"
     } else {
-        " tab agent  f follow  v picture/text  j/k scroll  G newest  q quit"
+        " tab agent  f follow  v picture/text  z zoom  j/k scroll  q quit"
     };
     put(b, foot.x, foot.y, foot.width, keys, fg(FOG));
 
     let wide = body.width >= 100;
     let rows = body.height;
-    if rows < 18 {
+    if s.big {
+        page(b, body, s);
+    } else if rows < 18 {
         activity(b, body, s);
     } else if wide {
         let log = (rows * 3 / 10).clamp(7, 16);
@@ -399,6 +437,15 @@ fn page(b: &mut Buffer, a: Rect, s: &State) {
             let name = if role == "heading" { bold(SNOW) } else { fg(SNOW) };
             put(b, i.x + 15, y, i.width.saturating_sub(15), p.next().unwrap_or(""), name);
         }
+        return;
+    }
+    if let Some((cw, ch)) = s.cell {
+        // As large as fits, in whole cells, with the page's own proportions.
+        let (w, h) = (i.width as f32 * cw as f32, (i.height - 1) as f32 * ch as f32);
+        let k = (w / img.width() as f32).min(h / img.height() as f32);
+        let cols = ((img.width() as f32 * k / cw as f32).round() as u16).clamp(1, i.width);
+        let lines = ((img.height() as f32 * k / ch as f32).round() as u16).clamp(1, i.height - 1);
+        s.spot.set(Some(Rect { x: i.x + (i.width - cols) / 2, y: i.y + 1, width: cols, height: lines }));
         return;
     }
     // Each cell shows two pixels, one above the other.

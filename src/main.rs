@@ -3,6 +3,7 @@ mod cdp;
 mod config;
 mod daemon;
 mod host;
+mod kitty;
 mod mcp;
 mod program;
 mod proto;

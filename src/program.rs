@@ -188,10 +188,10 @@ macro_rules! each {
 }
 
 impl Driver {
-    pub async fn start(name: &str, t: &crate::config::Target) -> Result<Driver, String> {
+    pub async fn start(name: &str, t: &crate::config::Target, fresh: &Arc<tokio::sync::Notify>) -> Result<Driver, String> {
         Ok(match &t.driver {
             Some(argv) => Driver::Program(Program::start(argv, &t.env).await?),
-            None => Driver::Browser(crate::browser::Browser::connect(name, t).await?),
+            None => Driver::Browser(crate::browser::Browser::connect(name, t, fresh.clone()).await?),
         })
     }
     pub fn alive(&self) -> bool {
@@ -206,6 +206,12 @@ impl Driver {
     pub async fn run(&self, agent: &str, args: &[String]) -> Result<Out, String> {
         each!(self, d => d.run(agent, args).await)
     }
+    /// Stops sending pictures until the next view.
+    pub async fn rest(&self) {
+        if let Driver::Browser(b) = self {
+            b.stop_cast().await;
+        }
+    }
     pub async fn close(&self) {
         each!(self, d => d.close().await)
     }
@@ -213,7 +219,10 @@ impl Driver {
     pub async fn view(&self, agent: &str, light: bool) -> Result<(AgentInfo, String, String), String> {
         match self {
             Driver::Browser(b) if !light => b.picture(agent).await.map(|(i, p)| (i, p, String::new())),
-            Driver::Browser(b) => b.outline(agent).await.map(|(i, t)| (i, String::new(), t)),
+            Driver::Browser(b) => {
+                b.stop_cast().await;
+                b.outline(agent).await.map(|(i, t)| (i, String::new(), t))
+            }
             Driver::Program(p) => p.outline(agent).map(|(i, t)| (i, String::new(), t)),
         }
     }
