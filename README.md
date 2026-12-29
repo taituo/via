@@ -38,6 +38,10 @@ via add show --headed                  # with a window, here
 via add desk --rex rex.example.ts.net --headed --env DISPLAY=:1   # on the host's desktop
 ```
 
+On a Mac, install Chrome for Testing or Chromium for local use, or run the browser on a host. Via
+falls back to your Chrome with a profile of its own, but while that runs, the Dock opens it in
+place of yours.
+
 `via help` lists the options for size, timeout, session, browser and arguments.
 They are stored in `~/.via/config.toml`.
 
@@ -58,7 +62,7 @@ via add desk --rex rex.example.ts.net --headed --env DISPLAY=:1 --view https://d
 via watch desk
 ```
 
-The window shows the desktop and nothing else. Via doesn't touch its picture or input, so it is
+Your own browser opens the desktop. Via doesn't touch its picture or input, so it is
 as smooth as the desktop is; [voxl](https://github.com/tembo/voxl) gives 60 pictures a second.
 
 To take over, use the page. A click, a key or the wheel stops the agent. It waits until you have

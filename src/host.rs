@@ -97,26 +97,23 @@ async fn local(name: &str, t: &Target) -> Result<Link, String> {
     Err(format!("the browser didn't open its debugging port in {} s", t.limit().as_secs()))
 }
 
-/// Opens an address in a window without tabs. Its own profile keeps the sign-in to a remote desktop.
+/// Opens an address in the person's own browser, where they are signed in.
 pub fn window(url: &str) -> Result<(), String> {
-    let bin = find_local().ok_or(format!("no Chrome or Chromium found; open {url} yourself"))?;
-    std::process::Command::new(bin)
-        .args(FLAGS.iter().filter(|f| !f.starts_with("--remote-debugging")))
-        .arg(format!("--app={url}"))
-        .arg(format!("--user-data-dir={}", crate::config::home().join("profiles").join(".watch").display()))
-        .args(["--window-size=1440,840", "--disable-features=Translate"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(drop)
-        .map_err(|e| e.to_string())
+    let open = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let o = std::process::Command::new(open).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    match o {
+        Ok(s) if s.success() => Ok(()),
+        _ => Err(format!("could not open a browser; go to {url}")),
+    }
 }
 
 fn find_local() -> Option<PathBuf> {
     let apps = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        // A Mac takes a running copy of an app for the app itself. A person's Chrome then doesn't open
+        // from the Dock while via runs another copy of it, so browsers made for automation come first.
+        "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
     ];
