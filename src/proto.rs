@@ -105,6 +105,9 @@ pub struct Frame {
     pub jpeg: String,
     #[serde(default)]
     pub outline: String,
+    /// The agent's latest click or field: a number that grows, and fractions of the width and height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<(u64, f64, f64)>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

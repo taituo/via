@@ -124,7 +124,8 @@ and only the changed parts go to the terminal.
 connections. `Tab` picks an
 agent. `via log` prints the latest commands.
 
-`via panel` opens the same view in a window of its own. **Take over** lets you click, scroll and
+`via panel` opens the same view in a window of its own. Each agent has a pointer with its
+name that shows where it clicks and types. **Take over** lets you click, scroll and
 type on an agent's page, and **Give back** returns it. Any web page can sit beside it, such as a
 remote desktop that is viewed in a browser:
 

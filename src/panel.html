@@ -9,8 +9,10 @@ body{background:var(--window);color:var(--text);font:13px/1.35 -apple-system,Bli
 nav{grid-row:1/-1;background:var(--side);border-right:1px solid var(--line);overflow:auto;padding:12px 10px;display:flex;flex-direction:column}
 nav h3,aside h3{margin:0;font-size:11px;font-weight:600;color:var(--dim);padding:0 8px 4px}
 nav h3:not(:first-child){padding-top:16px}
-nav button{display:flex;align-items:center;gap:8px;width:100%;height:28px;padding:0 8px;border:0;border-radius:6px;background:none;color:inherit;font:inherit;text-align:left}
-nav button::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:var(--c)}
+nav button{display:grid;grid-template-columns:8px minmax(0,1fr);align-items:center;column-gap:8px;width:100%;min-height:28px;padding-block:4px!important;padding:0 8px;border:0;border-radius:6px;background:none;color:inherit;font:inherit;text-align:left}
+nav button small{grid-column:2;font-size:11px;font-weight:400;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+nav button.run::before{animation:run 1s ease-in-out infinite alternate}@keyframes run{to{opacity:.3}}
+nav button::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--c)}
 nav button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 nav button[aria-pressed=true]{background:var(--on);font-weight:500}
 #state{margin-top:auto;padding:12px 8px 0;font-size:11px;color:var(--dim)}
@@ -37,6 +39,8 @@ main{display:contents}
 .drive #shot canvas{outline:3px solid var(--orange);cursor:pointer}
 #shot pre{margin:0;padding:12px 14px;position:absolute;inset:0;overflow:auto;white-space:pre-wrap;font:12px/1.5 ui-monospace,Menlo,monospace;background:var(--list);border-radius:6px}
 #shot p{color:var(--dim)}
+.cursor{position:absolute;left:0;top:0;z-index:2;pointer-events:none;transition:transform .28s cubic-bezier(.2,.8,.2,1),opacity .4s;color:var(--c);filter:drop-shadow(0 1px 2px rgba(0,0,0,.35))}
+.cursor svg{display:block}.cursor b{position:absolute;left:15px;top:16px;font-size:11px;font-weight:500;line-height:18px;padding:0 7px;border-radius:9px;background:var(--c);color:#fff;white-space:nowrap}
 .ring{position:absolute;width:30px;height:30px;margin:-15px;border:2px solid var(--orange);border-radius:50%;pointer-events:none;animation:ring .4s ease-out forwards}
 @keyframes ring{from{transform:scale(.2)}to{transform:scale(1);opacity:0}}
 #log{flex:1;overflow:auto;padding:0 14px;margin:0;list-style:none}
@@ -93,7 +97,7 @@ $('shot').addEventListener('paste',e=>{if(drive){e.preventDefault();hand({do:'te
 function frame(f){
   // A page that is being driven stays, whatever other agents do.
   if(drive&&(f.target!==mine[0]||f.agent!==mine[1]))return;
-  shown=f;$('title').firstChild.textContent=f.title||f.url;$('title').lastChild.textContent=f.agent+' on '+f.target+(f.url?' \u2014 '+f.url:'');
+  shown=f;queueMicrotask(()=>pointer(f));$('title').firstChild.textContent=f.title||f.url;$('title').lastChild.textContent=f.agent+' on '+f.target+(f.url?' \u2014 '+f.url:'');
   if(f.outline){img=null;$('shot').replaceChildren(el('pre',{textContent:f.outline}));return}
 }
 let next=null,painting=false;
@@ -109,14 +113,30 @@ async function paint(){
 let painted=0;
 // Grows small pictures too, which max-width alone does not.
 function fit(){if(!img)return;const s=$('shot'),k=Math.min(s.clientWidth/img.width,s.clientHeight/img.height);img.style.width=img.width*k+'px';img.style.height=img.height*k+'px'}
-new ResizeObserver(fit).observe($('shot'));
+new ResizeObserver(()=>{fit();aim()}).observe($('shot'));
+// The agent's own pointer. It glides to where the agent clicks or types.
+let cur=null,seen='',spot=null,rest;
+function aim(){if(!cur||!spot||!img)return;const s=$('shot').getBoundingClientRect(),r=img.getBoundingClientRect();cur.style.transform=`translate(${r.left-s.left+spot[1]*r.width-3}px,${r.top-s.top+spot[2]*r.height-2}px)`}
+function pointer(f){
+  const who=f.target+'/'+f.agent,id=who+(f.point?.[0]??'');if(id===seen&&cur?.isConnected)return;
+  const same=cur?.isConnected&&cur.dataset.a===who;seen=id;spot=f.point;
+  if(!spot||!img){cur?.remove();return}
+  if(!same){cur?.remove();cur=el('div',{className:'cursor'});cur.dataset.a=who;cur.style.setProperty('--c',color(f.agent));
+    cur.innerHTML='<svg width="18" height="22" viewBox="0 0 18 22"><path d="M2 1.5v16l4.2-3.9 2.7 6.2 3-1.3-2.7-6.1h5.8z" fill="currentColor" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+    cur.append(el('b',{textContent:f.agent}));cur.style.transition='none';$('shot').append(cur);aim();cur.offsetWidth;cur.style.transition=''}
+  aim();cur.style.opacity=1;clearTimeout(rest);rest=setTimeout(()=>cur&&(cur.style.opacity=.35),4000);
+  const k=el('i',{className:'ring'}),s=$('shot').getBoundingClientRect(),r=img.getBoundingClientRect();k.style.cssText=`left:${r.left-s.left+spot[1]*r.width}px;top:${r.top-s.top+spot[2]*r.height}px;border-color:${color(f.agent)};animation-delay:${same?.2:0}s;opacity:0`;k.style.opacity='';$('shot').append(k);setTimeout(()=>k.remove(),800)}
 function targets(list){
   const b=[];
   for(const t of list){if(!t.agents.length)continue;b.push(el('h3',{textContent:t.name,title:t.place}));
     for(const a of t.agents){const on=focus&&focus[0]===t.name&&focus[1]===a.name;
-      const x=el('button',{title:a.title||a.url},el('span',{textContent:a.name}));x.style.setProperty('--c',color(a.name));x.setAttribute('aria-label',t.name+' / '+a.name);x.setAttribute('aria-pressed',!!on);
+      const x=el('button',{title:a.title||a.url},el('span',{textContent:a.name}),el('small',{}));x.dataset.a=t.name+'/'+a.name;x.style.setProperty('--c',color(a.name));x.setAttribute('aria-label',t.name+' / '+a.name);x.setAttribute('aria-pressed',!!on);
       x.onclick=()=>{setDrive(false);setFocus([t.name,a.name]);targets(list)};b.push(x)}}
-  $('agents').replaceChildren(...b)}
+  $('agents').replaceChildren(...b);doing()}
+// Under each agent, its latest command.
+function doing(){
+  const last=new Map();for(const e of data.values())if(e.target!=='run')last.set(e.target+'/'+e.agent,e);
+  for(const x of $('agents').querySelectorAll('button')){const e=last.get(x.dataset.a);x.lastChild.textContent=e?e.cmd:'';x.classList.toggle('run',e?.status==='run')}}
 const data=new Map(),span=e=>e.ms<1000?e.ms+' ms':(e.ms/1000).toFixed(1)+' s';
 function entry(e){
   data.set(e.id,e);
@@ -126,7 +146,7 @@ function entry(e){
   li.append(el('span',{className:'r',textContent:e.status==='err'?e.result:e.agent+(e.result?'  '+e.result:''),title:e.result}),el('small',{textContent:new Date(e.at).toTimeString().slice(0,8)}));
   const old=rows.get(e.id);if(old)old.replaceWith(li);else $('log').prepend(li);rows.set(e.id,li);
   if(rows.size>300){const[k,v]=rows.entries().next().value;v.remove();rows.delete(k);data.delete(k)}
-  draw()}
+  doing();draw()}
 // One lane for each agent, two minutes wide. It stands still when nothing has happened for a while.
 const WIDE=120000;
 function draw(){

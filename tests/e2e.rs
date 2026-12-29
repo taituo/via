@@ -349,4 +349,8 @@ fn serves_the_window() {
     v.ok("w", &["web", "eval", &js]);
     v.ok("a", &["web", "wait", "Painettu"]);
     assert!(v.ok("a", &["log"]).contains("click on a's page"));
+    // The window shows where the agent itself clicks.
+    v.ok("a", &["web", "click", "Painettu"]);
+    v.ok("w", &["web", "wait", "400"]);
+    assert_eq!(v.ok("w", &["web", "eval", "document.querySelector('.cursor b').textContent"]), "a");
 }

@@ -400,6 +400,7 @@ impl Daemon {
 
     /// Sends pictures of the page in focus, but only while someone watches and only when it changed.
     async fn pictures(self: Arc<Self>) {
+        let mut held: (Option<(String, String)>, Instant) = (None, Instant::now());
         loop {
             let _ = tokio::time::timeout(Duration::from_millis(900), self.fresh.notified()).await;
             if self.events.receiver_count() == 0 {
@@ -410,14 +411,26 @@ impl Daemon {
                 }
                 continue;
             }
-            let on = lock(&self.focus).clone().or_else(|| lock(&self.latest).clone());
+            let picked = lock(&self.focus).clone();
+            let mut on = picked.clone().or_else(|| lock(&self.latest).clone());
+            // With several agents at work, a person needs a moment with each.
+            let calm = picked.is_none() && crate::browser::SMOOTH.load(Ordering::Relaxed) > 0;
+            if calm && held.0.is_some() && held.0 != on && held.1.elapsed() < DWELL {
+                on = held.0.clone();
+            } else if held.0 != on {
+                held = (on.clone(), Instant::now());
+            }
             let Some((target, agent)) = on else { continue };
             let slot = lock(&self.slots).get(&target).cloned();
             let Some(b) = slot.and_then(|s| lock(&s.shown).1.clone()).filter(|b| b.alive()) else { continue };
             let light = self.light.load(Ordering::Relaxed);
-            let Ok((i, jpeg, outline)) = b.view(&agent, light).await else { continue };
+            let Ok((i, jpeg, outline)) = b.view(&agent, light).await else {
+                held.0 = None;
+                continue;
+            };
+            let point = b.point(&agent);
             {
-                let key = format!("{target}/{agent}/{}/{}/{jpeg}{outline}", i.tab, i.url);
+                let key = format!("{target}/{agent}/{}/{}/{point:?}/{jpeg}{outline}", i.tab, i.url);
                 let mut last = lock(&self.last_picture);
                 if *last == key {
                     continue;
@@ -425,13 +438,16 @@ impl Daemon {
                 *last = key;
             }
             let (tab, url, title) = (i.tab, short_url(&i.url), i.title);
-            self.send(&Event::Frame(Frame { target, agent, tab, url, title, jpeg, outline }));
+            self.send(&Event::Frame(Frame { target, agent, tab, url, title, jpeg, outline, point }));
             if crate::browser::SMOOTH.load(Ordering::Relaxed) == 0 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
     }
 }
+
+/// How long the window stays with an agent before it follows another.
+const DWELL: Duration = Duration::from_secs(3);
 
 /// The least time between two pictures for a watcher that isn't smooth.
 const THIN: Duration = Duration::from_millis(250);

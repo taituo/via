@@ -43,6 +43,8 @@ pub struct Browser {
     cast: Mutex<Option<Cast>>,
     /// Tells the daemon that there is a new picture.
     fresh: Arc<Notify>,
+    /// For each agent, where it last clicked or typed.
+    points: Mutex<HashMap<String, (u64, f64, f64)>>,
     _tunnel: Option<tokio::process::Child>,
 }
 
@@ -108,6 +110,7 @@ impl Browser {
             turns: Mutex::default(),
             cast: Mutex::default(),
             fresh,
+            points: Mutex::default(),
             _tunnel: link.tunnel,
         });
         tokio::spawn(listen(Arc::downgrade(&b), events));
@@ -315,6 +318,7 @@ impl Browser {
                 let mut p = self.page(&t, &format!("point({})", json!(r))).await?;
                 self.act(agent, &t, async {
                     for _ in 0..3 {
+                        self.mark(agent, &p);
                         self.press_mouse(&t, &p).await?;
                         // An error here means that the click took the page away.
                         let landed = self.page(&t, "landed()").await;
@@ -336,6 +340,9 @@ impl Browser {
                 }
                 let t = self.tab(agent)?;
                 let how = self.page(&t, &format!("fill({}, {})", json!(r), json!(text))).await?;
+                if SMOOTH.load(Ordering::Relaxed) > 0 && let Ok(p) = self.page(&t, &format!("spot({})", json!(r))).await {
+                    self.mark(agent, &p);
+                }
                 self.act(agent, &t, async {
                     if how == "type" {
                         if text.is_empty() {
@@ -503,6 +510,20 @@ impl Browser {
             Hand::Text { text } => self.cdp.call(&t.session, "Input.insertText", json!({"text": text})).await.map(drop),
             Hand::Key { key } => self.press(&t, key).await,
         }
+    }
+
+    /// Notes where an agent acts, so that a watcher sees it at once.
+    fn mark(&self, agent: &str, p: &Value) {
+        if let (Some(x), Some(y)) = (p[2].as_f64(), p[3].as_f64()) {
+            let mut g = lock(&self.points);
+            let n = g.get(agent).map_or(0, |p| p.0) + 1;
+            g.insert(agent.into(), (n, x, y));
+            self.fresh.notify_one();
+        }
+    }
+
+    pub fn point(&self, agent: &str) -> Option<(u64, f64, f64)> {
+        lock(&self.points).get(agent).copied()
     }
 
     async fn press_mouse(&self, t: &Tab, at: &Value) -> Res<()> {

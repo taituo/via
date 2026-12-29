@@ -688,6 +688,7 @@ mod tests {
                     title: "日本語".repeat(40),
                     jpeg: String::new(),
                     outline: String::new(),
+                    point: None,
                 };
                 s.frame = Some((f, RgbImage::new(1280, 800)));
             }

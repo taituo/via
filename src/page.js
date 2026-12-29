@@ -180,7 +180,12 @@ globalThis.via ||= (() => {
       const viaLabel = hit?.closest?.('label')?.control === e;
       if (hit && !inside(e, hit) && !viaLabel) throw `${ref} is covered by <${hit.tagName.toLowerCase()}> "${clean(hit.innerText, 40)}"`;
       aim = { e, x: r.x, y: r.y };
-      return [x, y];
+      return [x, y, x / innerWidth, y / innerHeight];
+    },
+    // Where a field is, as fractions of the window, for those who watch.
+    spot(ref) {
+      const r = get(ref, true).getBoundingClientRect();
+      return [0, 0, (r.x + Math.min(r.width / 2, 60)) / innerWidth, (r.y + r.height / 2) / innerHeight];
     },
     // False when the click missed and is worth another try. A press that opens or removes something is fine.
     landed() {
