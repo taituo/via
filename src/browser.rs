@@ -49,11 +49,14 @@ struct Cast {
     session: String,
     jpeg: String,
     at: Instant,
+    /// Pictures in the current second, and when it began.
+    burst: (u32, Instant),
 }
 
-/// How long the browser waits for the answer to a picture. It has about three on the way at a time, so
-/// a moving page gives some four pictures a second.
-const FRAME: Duration = Duration::from_millis(700);
+/// How long the browser waits for the answer to a picture, which sets its pace. It has about three on
+/// the way at a time. What an agent does shows at once, and a page that keeps moving slows down.
+const QUICK: Duration = Duration::from_millis(40);
+const STEADY: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct Agent {
@@ -526,11 +529,17 @@ impl Browser {
         Ok((AgentInfo { name: agent.into(), tab: t.name, tabs: 0, url: t.url, title: t.title }, text))
     }
 
-    fn keep_frame(&self, session: &str, jpeg: &str) -> bool {
+    /// Returns how long to wait before the next one, or nothing when this tab is no longer watched.
+    fn keep_frame(&self, session: &str, jpeg: &str) -> Option<Duration> {
         let mut g = lock(&self.cast);
-        let Some(c) = g.as_mut().filter(|c| c.session == session) else { return false };
+        let c = g.as_mut().filter(|c| c.session == session)?;
         (c.jpeg, c.at) = (jpeg.into(), Instant::now());
-        true
+        if c.burst.1.elapsed() > Duration::from_secs(1) {
+            // A busy second is followed by one that starts slowly.
+            c.burst = (if c.burst.0 >= 6 && c.burst.1.elapsed() < Duration::from_secs(2) { 6 } else { 0 }, Instant::now());
+        }
+        c.burst.0 += 1;
+        Some(if c.burst.0 > 6 { STEADY } else { QUICK })
     }
 
     pub async fn stop_cast(&self) {
@@ -554,7 +563,7 @@ impl Browser {
             known => {
                 if known.is_none() {
                     self.stop_cast().await;
-                    *lock(&self.cast) = Some(Cast { session: t.session.clone(), jpeg: String::new(), at: Instant::now() });
+                    *lock(&self.cast) = Some(Cast { session: t.session.clone(), jpeg: String::new(), at: Instant::now(), burst: (0, Instant::now()) });
                     let p = json!({"format": "jpeg", "quality": 75, "maxWidth": 1600, "maxHeight": 1600});
                     self.cdp.call(&t.session, "Page.startScreencast", p).await?;
                 }
@@ -577,11 +586,11 @@ async fn listen(b: std::sync::Weak<Browser>, mut events: mpsc::UnboundedReceiver
         match e["method"].as_str().unwrap_or("") {
             "Page.screencastFrame" => {
                 let session = e["sessionId"].as_str().unwrap_or("").to_string();
-                if b.keep_frame(&session, p["data"].as_str().unwrap_or("")) {
+                if let Some(wait) = b.keep_frame(&session, p["data"].as_str().unwrap_or("")) {
                     b.fresh.notify_one();
                     // The browser waits for this answer before the next picture, which sets the pace.
                     tokio::spawn(async move {
-                        sleep(FRAME).await;
+                        sleep(wait).await;
                         let p = json!({"sessionId": p["sessionId"]});
                         b.cdp.call(&session, "Page.screencastFrameAck", p).await
                     });

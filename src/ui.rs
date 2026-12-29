@@ -97,6 +97,7 @@ pub fn run(light: bool) -> Result<(), String> {
     });
     let mut st = State { light, cell, ..Default::default() };
     let mut shown = None;
+    let mut canvas = crate::kitty::Canvas::default();
     let r = loop {
         st.now = chrono::Utc::now().timestamp_millis();
         if let Err(e) = term.draw(|f| draw(f.buffer_mut(), &st)) {
@@ -109,8 +110,8 @@ pub fn run(light: bool) -> Result<(), String> {
         let want = st.spot.take().map(|r| (st.count, r, st.moving));
         if want != shown {
             let out = match (&want, &st.frame) {
-                (Some((_, r, light)), Some((_, img))) => crate::kitty::show(img, *r, st.cell.unwrap_or((8, 16)), *light),
-                _ => crate::kitty::clear(),
+                (Some((_, r, light)), Some((_, img))) => canvas.show(img, *r, st.cell.unwrap_or((8, 16)), *light),
+                _ => canvas.clear(),
             };
             let _ = std::io::stdout().write_all(out.as_bytes()).and_then(|()| std::io::stdout().flush());
             shown = want;
@@ -134,7 +135,8 @@ pub fn run(light: bool) -> Result<(), String> {
                     }
                     let old = (st.focus.clone(), st.light);
                     if matches!(t, Term::Resize(..)) {
-                        shown = None; // the terminal was cleared
+                        shown = None;
+                        canvas.forget(); // the terminal was cleared
                     }
                     if st.input(&t) {
                         end = Some(Ok(()));
@@ -150,7 +152,7 @@ pub fn run(light: bool) -> Result<(), String> {
         }
     };
     if st.cell.is_some() {
-        let _ = std::io::stdout().write_all(crate::kitty::clear().as_bytes());
+        let _ = std::io::stdout().write_all(canvas.clear().as_bytes());
     }
     let _ = execute!(std::io::stdout(), event::DisableMouseCapture);
     ratatui::restore();
@@ -177,7 +179,7 @@ impl State {
             Event::Targets { list } => self.targets = list,
             Event::Frame(mut f) => {
                 self.count += 1;
-                self.moving = self.came.is_some_and(|t| t.elapsed() < Duration::from_millis(700));
+                self.moving = self.came.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
                 self.came = Some(Instant::now());
                 if !f.outline.is_empty() {
                     self.frame = Some((f, RgbImage::default()));

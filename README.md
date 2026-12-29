@@ -118,7 +118,8 @@ same commands as one MCP tool:
 In Rex, `via pane` opens the overview beside the pane you are in. `via` or `via ui` shows a live picture of the page, the agents, and what they
 did. In a terminal with
 the Kitty graphics protocol, such as Rex, Ghostty or Kitty, the picture has real pixels;
-others get colored half blocks. The browser sends a picture only when the page changes.
+others get colored half blocks. The browser sends a picture only when the page changes,
+and only the changed parts go to the terminal.
 `z` gives the picture the whole pane, and `v` switches to a text outline, which suits slow
 connections. `Tab` picks an
 agent. `via log` prints the latest commands.

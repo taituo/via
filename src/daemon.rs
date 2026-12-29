@@ -372,7 +372,7 @@ impl Daemon {
             }
             let (tab, url, title) = (i.tab, short_url(&i.url), i.title);
             self.send(&Event::Frame(Frame { target, agent, tab, url, title, jpeg, outline }));
-            tokio::time::sleep(Duration::from_millis(220)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 }
