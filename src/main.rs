@@ -5,6 +5,7 @@ mod daemon;
 mod host;
 mod kitty;
 mod mcp;
+mod panel;
 mod program;
 mod proto;
 mod run;
@@ -20,7 +21,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
-const RESERVED: &[&str] = &["add", "daemon", "help", "log", "mcp", "pane", "remove", "run", "share", "show", "stop", "targets", "trace", "ui"];
+const RESERVED: &[&str] = &["add", "daemon", "help", "log", "mcp", "pane", "panel", "remove", "run", "share", "show", "stop", "targets", "trace", "ui"];
 
 fn help() -> String {
     format!(
@@ -49,6 +50,10 @@ Commands for via:
   run ADDON/SCRIPT [ARG...]
                           run ~/.via/addons/ADDON/SCRIPT.sh as one unit; x in the
                           overview stops it
+  panel                   open the view in a window of its own, where you can also
+                          take over a page with mouse and keyboard
+      --view NAME=ADDRESS add another program's web view to it; empty removes it
+      --no-open           print the address instead of opening a window
   pane [SIDE] [PERCENT]   open the same view in a Rex pane beside this one
   mcp                     serve the commands over MCP on standard input and output
   targets                 list targets
@@ -91,6 +96,7 @@ fn main() -> ExitCode {
         }
         "mcp" => mcp::serve(),
         "pane" => pane(&args[1..]),
+        "panel" => panel::run(&args[1..]),
         "show" => show::run(&args[1..]),
         "run" => match run::run(&args[1..]) {
             Ok(c) => return ExitCode::from(c as u8),

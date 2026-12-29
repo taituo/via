@@ -15,6 +15,8 @@ pub enum Request {
         #[serde(default)]
         run: Option<u64>,
     },
+    /// Sent on a watch connection: a person does something on an agent's page.
+    Hand { on: (String, String), hand: Hand },
     /// Starts a run, whose steps belong together. The answer is its ID, and later a line if someone
     /// stops it. The connection stays open until the run ends.
     Begin { agent: String, name: String, args: usize },
@@ -28,6 +30,16 @@ pub enum Request {
     /// With `light`, frames hold the page's outline instead of a picture.
     Focus { on: Option<(String, String)>, light: bool },
     Stop,
+}
+
+/// What a person does by hand. Places are fractions of the picture's width and height.
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "do", rename_all = "lowercase")]
+pub enum Hand {
+    Click { x: f64, y: f64 },
+    Scroll { x: f64, y: f64, by: f64 },
+    Text { text: String },
+    Key { key: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]

@@ -105,7 +105,7 @@ impl Daemon {
                 true => Response { out: "ok".into(), ..Default::default() },
                 false => fail(1, "no such run in progress"),
             },
-            Ok(Request::Focus { .. } | Request::End { .. }) => fail(2, "this needs a connection of its own"),
+            Ok(Request::Focus { .. } | Request::End { .. } | Request::Hand { .. }) => fail(2, "this needs a connection of its own"),
             Err(e) => fail(2, &format!("bad request: {e}")),
         };
         let stop = matches!(serde_json::from_str(&line), Ok(Request::Stop));
@@ -115,6 +115,34 @@ impl Daemon {
         if stop {
             self.stop.notify_one();
         }
+    }
+
+    /// Does what a person does in the window. Clicks and keys such as Enter are logged, typed text is not.
+    async fn hand(&self, (target, agent): (String, String), hand: Hand) {
+        let slot = lock(&self.slots).get(&target).cloned();
+        let Some(Driver::Browser(b)) = slot.and_then(|s| lock(&s.shown).1.clone()) else { return };
+        let start = Instant::now();
+        let r = b.hand(&agent, &hand).await;
+        let cmd = match &hand {
+            Hand::Click { .. } => format!("click on {agent}'s page"),
+            Hand::Key { key } if key == "Enter" => format!("key Enter on {agent}'s page"),
+            _ if r.is_err() => "input".into(),
+            _ => return,
+        };
+        let e = Entry {
+            id: self.next.fetch_add(1, Ordering::Relaxed),
+            at: chrono::Utc::now().timestamp_millis(),
+            agent: "you".into(),
+            target,
+            cmd: clean(&cmd, 160),
+            status: if r.is_ok() { Status::Ok } else { Status::Err },
+            result: r.err().map(|m| clean(&hide_queries(&m), 160)).unwrap_or_default(),
+            ms: start.elapsed().as_millis() as u64,
+            session: None,
+            run: None,
+        };
+        self.record(&e);
+        self.keep(&e);
     }
 
     fn halt(&self, run: u64) -> bool {
@@ -179,6 +207,14 @@ impl Daemon {
         mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
         mut w: tokio::net::unix::OwnedWriteHalf,
     ) {
+        // In a task of its own, one after another, so that a slow page doesn't hold up the pictures.
+        let (hands, mut todo) = tokio::sync::mpsc::unbounded_channel();
+        let d = self.clone();
+        tokio::spawn(async move {
+            while let Some((on, hand)) = todo.recv().await {
+                d.hand(on, hand).await;
+            }
+        });
         let mut rx = self.events.subscribe();
         let mut first: Vec<Event> = lock(&self.history).iter().cloned().map(Event::Entry).collect();
         first.push(Event::Targets { list: self.targets() });
@@ -200,6 +236,7 @@ impl Daemon {
                             self.fresh.notify_one();
                         }
                         Ok(Request::Halt { run }) => drop(self.halt(run)),
+                        Ok(Request::Hand { on, hand }) => drop(hands.send((on, hand))),
                         _ => {}
                     },
                     _ => return,

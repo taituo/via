@@ -97,7 +97,7 @@ async fn local(name: &str, t: &Target) -> Result<Link, String> {
     Err(format!("the browser didn't open its debugging port in {} s", t.limit().as_secs()))
 }
 
-fn find_local() -> Option<PathBuf> {
+pub fn find_local() -> Option<PathBuf> {
     let apps = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",

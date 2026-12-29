@@ -287,3 +287,57 @@ fn runs_and_stops_scripts() {
     assert!(start.elapsed() < Duration::from_secs(10));
     assert!(v.ok("a", &["log"]).contains("stopped after 1 steps"));
 }
+
+/// The window's page is only for those who have its key, and passes on what a person does.
+#[test]
+fn serves_the_window() {
+    let home = PathBuf::from(format!("/tmp/via-win-{}", std::process::id()));
+    let v = Via(home.clone());
+    let url = format!("http://127.0.0.1:{}/", site());
+    if v.run("a", &["web", "open", &url]).1.contains("no Chrome or Chromium found") {
+        return;
+    }
+    assert!(v.err("a", &["panel", "--view", "x=file:///etc/passwd"]).contains("not an http"));
+    let mut p = Command::new(env!("CARGO_BIN_EXE_via"))
+        .args(["panel", "--no-open", "--view", "extra=http://127.0.0.1:9/"])
+        .env("VIA_HOME", &home)
+        .env_remove("VIA_SOCK")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut at = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(p.stdout.take().unwrap()), &mut at).unwrap();
+    let at = at.trim().to_string();
+    let (host, key) = at.strip_prefix("http://").unwrap().split_once("/?k=").unwrap();
+    let get = |path: &str, head: &str| {
+        let mut c = std::net::TcpStream::connect(host).unwrap();
+        write!(c, "GET {path} HTTP/1.1\r\n{head}\r\n").unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut b = [0; 200];
+        let n = c.read(&mut b).unwrap_or(0);
+        String::from_utf8_lossy(&b[..n]).lines().next().unwrap_or("").to_string()
+    };
+    let up = |origin: &str| format!("Host: {host}\r\nOrigin: {origin}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n");
+    let own = format!("http://{host}");
+    assert!(get(&format!("/?k={key}"), &format!("Host: {host}\r\n")).contains("200"));
+    assert!(get("/?k=x", &format!("Host: {host}\r\n")).contains("403"));
+    assert!(get(&format!("/?k={key}"), "Host: evil.example\r\n").contains("403"));
+    assert!(get(&format!("/ws?k={key}"), &up(&own)).contains("101"));
+    assert!(get(&format!("/ws?k={key}"), &up("http://evil.example")).contains("403"));
+    assert!(get("/ws?k=x", &up(&own)).contains("403"));
+
+    // One agent uses the window to take over the page of another.
+    v.ok("w", &["web", "open", &at]);
+    v.ok("w", &["web", "wait", "web / a"]);
+    v.ok("w", &["web", "click", "web / a"]);
+    v.ok("w", &["web", "wait", "Koti"]);
+    v.ok("w", &["web", "wait", "600"]);
+    v.ok("w", &["web", "click", "Take over"]);
+    let spot = v.ok("a", &["web", "eval", "let r=b.getBoundingClientRect();[(r.x+r.width/2)/innerWidth,(r.y+r.height/2)/innerHeight]"]);
+    let js = format!("let [x,y]={spot},r=img.getBoundingClientRect();img.dispatchEvent(new MouseEvent('click',{{bubbles:true,clientX:r.x+x*r.width,clientY:r.y+y*r.height}}));1");
+    v.ok("w", &["web", "eval", &js]);
+    v.ok("a", &["web", "wait", "Painettu"]);
+    assert!(v.ok("a", &["log"]).contains("click on a's page"));
+    let _ = p.kill();
+    let _ = p.wait();
+}

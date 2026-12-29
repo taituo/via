@@ -124,6 +124,16 @@ and only the changed parts go to the terminal.
 connections. `Tab` picks an
 agent. `via log` prints the latest commands.
 
+`via panel` opens the same view in a window of its own. **Take over** lets you click, scroll and
+type on an agent's page, and **Give back** returns it. Any web page can sit beside it, such as a
+remote desktop that is viewed in a browser:
+
+```sh
+via panel --view desk=https://desk.example:8443/
+```
+
+The window is served on 127.0.0.1 only, to a key that changes every time.
+
 ## Transcripts
 
 Each log line holds the session ID that Claude Code or Codex gives its commands.

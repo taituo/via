@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>via</title>
+<style>
+:root{color-scheme:dark;--night:#070b14;--ice:#0d1424;--ridge:#1c2740;--fog:#8793ae;--snow:#dce6f5;--ember:#ff8a5b;--ok:#4ade9c;--crit:#ff5470}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--night);color:var(--snow);font:13px/1.5 ui-monospace,"SF Mono",Menlo,Consolas,monospace;display:grid;grid-template-rows:auto minmax(0,1fr);gap:8px;padding:8px}
+header{display:flex;gap:14px;align-items:center;padding:2px 6px}
+header b{color:var(--ember)}#state{margin-left:auto;color:var(--fog)}
+button{font:inherit;color:var(--fog);background:none;border:1px solid var(--ridge);padding:2px 9px;cursor:pointer}
+button:hover{color:var(--snow)}button[aria-pressed=true]{color:var(--night);background:var(--ember);border-color:var(--ember)}
+:focus-visible{outline:2px solid var(--ember);outline-offset:1px}
+main{display:grid;gap:8px;min-height:0;grid-template-columns:minmax(0,3fr) minmax(0,2fr);grid-template-rows:minmax(0,3fr) minmax(0,2fr)}
+main.solo{grid-template-columns:minmax(0,1fr)}
+.pane{background:var(--ice);min:0;min-width:0;min-height:0;display:flex;flex-direction:column;border:1px solid transparent}
+.pane>h2{margin:0;font:inherit;display:flex;gap:10px;align-items:center;padding:4px 6px 4px 10px;white-space:nowrap}
+.pane>h2 span{overflow:hidden;text-overflow:ellipsis;color:var(--fog);flex:1}
+.pane.big{position:fixed;inset:8px;z-index:5}
+#live{grid-row:1/3}#live.drive{border-color:var(--ember)}
+#shot{flex:1;min-height:0;display:flex;align-items:flex-start;justify-content:center;overflow:auto;outline:none}
+#shot img{max-width:100%;max-height:100%;display:block;user-select:none}
+.drive #shot img{cursor:pointer}
+#shot pre{margin:0;padding:8px 12px;width:100%;white-space:pre-wrap}
+#agents{display:flex;flex-wrap:wrap;gap:6px;padding:0 8px 6px}
+#views{display:grid;gap:8px;min-height:0}
+#views iframe{flex:1;border:0;width:100%;background:#000}
+#log{flex:1;overflow:auto;padding:0 10px 8px;margin:0;list-style:none}
+#log li{display:grid;grid-template-columns:8ch 13ch minmax(0,1fr) auto;gap:10px;padding:1px 0}
+#log li>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#log time,#log small{color:var(--fog);font-size:inherit}
+#log .r{grid-column:3/5;color:var(--fog)}#log .err .r{color:var(--crit)}
+#log .step{padding-left:1.5ch;border-left:2px solid var(--ember)}
+</style></head><body>
+<header><b>VIA</b><span id="where"></span><span id="state" role="status">connecting</span></header>
+<main>
+<section class="pane" id="live"><h2>Page <span id="title"></span><button id="follow" aria-pressed="true">Follow</button><button id="drive" aria-pressed="false">Take over</button><button data-big>Zoom</button></h2><div id="agents"></div><div id="shot" tabindex="0"></div></section>
+<div id="views"></div>
+<section class="pane"><h2>Steps <span></span><button data-big>Zoom</button></h2><ol id="log"></ol></section>
+</main>
+<script>
+'use strict';
+const VIEWS=/*VIEWS*/[],$=i=>document.getElementById(i),el=(t,p,...c)=>{const e=Object.assign(document.createElement(t),p);e.append(...c);return e};
+let ws,focus=null,shown=null,drive=false,img=null;const rows=new Map();
+const send=o=>ws?.readyState===1&&ws.send(JSON.stringify(o));
+for(const[n,u]of Object.entries(VIEWS)){
+  const f=el('iframe',{src:u,title:n,allow:'autoplay; fullscreen; clipboard-read; clipboard-write'});
+  // A view keeps its own origin, but can't move or script this window.
+  f.setAttribute('sandbox','allow-scripts allow-same-origin allow-forms allow-pointer-lock');
+  const big=el('button',{textContent:'Zoom'});big.dataset.big='';
+  $('views').append(el('section',{className:'pane'},el('h2',{},n+' ',el('span',{textContent:u}),big),f));
+}
+if(!Object.keys(VIEWS).length){$('views').remove();document.querySelector('#log').parentNode.style.gridRow='1/3'}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-big]');if(b){const on=b.closest('.pane').classList.toggle('big');b.textContent=on?'Back':'Zoom'}});
+function setFocus(f){focus=f;$('follow').setAttribute('aria-pressed',!f);send({op:'focus',on:f,light:false})}
+function setDrive(on){drive=on&&!!shown;$('drive').setAttribute('aria-pressed',drive);$('drive').textContent=drive?'Give back':'Take over';$('live').classList.toggle('drive',drive);if(drive){setFocus([shown.target,shown.agent]);$('shot').focus()}}
+$('follow').onclick=()=>{setDrive(false);setFocus(null)};
+$('drive').onclick=()=>setDrive(!drive);
+const hand=h=>drive&&shown&&send({op:'hand',on:[shown.target,shown.agent],hand:h});
+const at=e=>{const r=img.getBoundingClientRect();return{x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height}};
+$('shot').addEventListener('click',e=>{if(drive&&e.target===img)hand({do:'click',...at(e)})});
+let roll=0,rollAt=null;
+$('shot').addEventListener('wheel',e=>{if(!drive||e.target!==img)return;e.preventDefault();const p=at(e);roll+=e.deltaY;rollAt??=setTimeout(()=>{hand({do:'scroll',...p,by:roll});roll=0;rollAt=null},60)},{passive:false});
+$('shot').addEventListener('keydown',e=>{
+  if(!drive||e.metaKey||e.ctrlKey||e.isComposing)return;
+  if(e.key.length===1)hand({do:'text',text:e.key});
+  else if(/^(Enter|Tab|Escape|Backspace|Delete|Arrow\w+|Page\w+|Home|End)$/.test(e.key))hand({do:'key',key:e.key});
+  else return;
+  e.preventDefault()});
+$('shot').addEventListener('paste',e=>{if(drive){e.preventDefault();hand({do:'text',text:e.clipboardData.getData('text')})}});
+function frame(f){
+  // A page that is being driven stays, whatever other agents do.
+  if(drive&&(f.target!==shown.target||f.agent!==shown.agent))return;
+  shown=f;$('where').textContent=f.target+' / '+f.agent;$('title').textContent=f.title+'  '+f.url;
+  if(f.outline){img=null;$('shot').replaceChildren(el('pre',{textContent:f.outline}));return}
+  if(!img){img=el('img',{alt:'Live picture of the page',draggable:false});$('shot').replaceChildren(img)}
+  img.src='data:image/jpeg;base64,'+f.jpeg;
+}
+function targets(list){
+  const b=[];
+  for(const t of list)for(const a of t.agents){const on=focus&&focus[0]===t.name&&focus[1]===a.name;
+    const x=el('button',{textContent:t.name+' / '+a.name,title:a.url});x.setAttribute('aria-pressed',!!on);
+    x.onclick=()=>{setDrive(false);setFocus([t.name,a.name]);targets(list)};b.push(x)}
+  $('agents').replaceChildren(...b)}
+function entry(e){
+  const time=new Date(e.at).toTimeString().slice(0,8),ms=e.status==='run'?'…':e.ms<1000?e.ms+' ms':(e.ms/1000).toFixed(1)+' s';
+  const li=el('li',{className:(e.status==='err'?'err ':'')+(e.run?'step':'')},el('time',{textContent:time}),el('small',{textContent:e.agent}),el('span',{textContent:e.cmd,title:e.cmd}),el('small',{textContent:ms}));
+  if(e.target==='run'&&e.status==='run'){const s=el('button',{textContent:'Stop'});s.onclick=()=>send({op:'halt',run:e.id});li.lastChild.replaceWith(s)}
+  if(e.result)li.append(el('span',{className:'r',textContent:(e.status==='err'?'✖ ':'✓ ')+e.result,title:e.result}));
+  const old=rows.get(e.id);if(old)old.replaceWith(li);else $('log').prepend(li);rows.set(e.id,li);
+  if(rows.size>300){const[k,v]=rows.entries().next().value;v.remove();rows.delete(k)}}
+function connect(){
+  ws=new WebSocket(`ws://${location.host}/ws${location.search}`);
+  ws.onopen=()=>{$('state').textContent='● live';rows.clear();$('log').replaceChildren();if(focus)setFocus(focus)};
+  ws.onmessage=m=>{const e=JSON.parse(m.data);e.ev==='frame'?frame(e):e.ev==='entry'?entry(e):targets(e.list)};
+  ws.onclose=()=>{$('state').textContent='○ reconnecting';setTimeout(connect,1000)}}
+connect();
+</script></body></html>

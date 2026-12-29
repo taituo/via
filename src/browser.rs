@@ -2,7 +2,7 @@
 use crate::cdp::{Cdp, lock};
 use crate::config::Target;
 use crate::host;
-use crate::proto::{AgentInfo, FileOut};
+use crate::proto::{AgentInfo, FileOut, Hand};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -477,6 +477,30 @@ impl Browser {
             format!("ok{slow}")
         }
         .into())
+    }
+
+    /// Passes on what a person does to the picture of an agent's page.
+    pub async fn hand(&self, agent: &str, h: &Hand) -> Res<()> {
+        let t = self.tab(agent)?;
+        let place = async |x: f64, y: f64| {
+            let v = self.cdp.call(&t.session, "Page.getLayoutMetrics", json!({})).await?;
+            let v = &v["cssVisualViewport"];
+            let on = |f: f64, side: &str| f.clamp(0.0, 1.0) * v[side].as_f64().unwrap_or(0.0);
+            Res::Ok((on(x, "clientWidth"), on(y, "clientHeight")))
+        };
+        match h {
+            Hand::Click { x, y } => {
+                let (x, y) = place(*x, *y).await?;
+                self.press_mouse(&t, &json!([x, y])).await
+            }
+            Hand::Scroll { x, y, by } => {
+                let (x, y) = place(*x, *y).await?;
+                let m = json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": by});
+                self.cdp.call(&t.session, "Input.dispatchMouseEvent", m).await.map(drop)
+            }
+            Hand::Text { text } => self.cdp.call(&t.session, "Input.insertText", json!({"text": text})).await.map(drop),
+            Hand::Key { key } => self.press(&t, key).await,
+        }
     }
 
     async fn press_mouse(&self, t: &Tab, at: &Value) -> Res<()> {
