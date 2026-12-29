@@ -1,0 +1,574 @@
+//! One running browser: each agent's tabs and the commands that act on them.
+use crate::cdp::{Cdp, lock};
+use crate::config::Target;
+use crate::host;
+use crate::proto::{AgentInfo, FileOut};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::time::sleep;
+
+const PAGE_JS: &str = include_str!("page.js");
+
+pub const VERBS: &str = "\
+open URL [--new]        load a page, in a new tab with --new
+snap [TEXT] [--all]     list headings, links and fields with refs such as e12,
+                        or only those that contain TEXT
+text                    print the page's text
+click REF               click an element
+type REF TEXT [--enter] replace a field's text, or choose an option in a list
+key KEY                 press Enter, Tab, Escape, ArrowDown, PageDown...
+wait TEXT | MS          wait until the page shows TEXT, or for MS milliseconds
+eval JS                 run JavaScript in the page and print the result
+shot [FILE] [--full]    save a PNG screenshot
+back | reload           go back in history, or load the page again
+tabs | tab t2 | close   list tabs, switch to one, close this one
+quit                    close the browser";
+
+pub struct Browser {
+    cdp: Arc<Cdp>,
+    pub version: String,
+    name: String,
+    agents: Mutex<HashMap<String, Agent>>,
+    /// Lets each agent run one command at a time.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    _tunnel: Option<tokio::process::Child>,
+}
+
+#[derive(Default)]
+struct Agent {
+    tabs: Vec<Tab>,
+    current: usize,
+    made: usize,
+    /// Things that happened on their own, such as a dialog. Shown with the next answer.
+    notes: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Tab {
+    name: String,
+    target: String,
+    session: String,
+    url: String,
+    title: String,
+}
+
+pub struct Out {
+    pub text: String,
+    pub file: Option<FileOut>,
+}
+
+impl From<String> for Out {
+    fn from(text: String) -> Self {
+        Out { text, file: None }
+    }
+}
+
+type Res<T> = Result<T, String>;
+
+impl Browser {
+    pub async fn connect(name: &str, t: &Target) -> Res<Arc<Browser>> {
+        let link = host::connect(name, t).await?;
+        let (cdp, events) = Cdp::connect(link.io, &link.path).await?;
+        let v = cdp.call("", "Browser.getVersion", json!({})).await?;
+        cdp.call("", "Browser.setDownloadBehavior", json!({"behavior": "deny"})).await?;
+        cdp.call("", "Target.setDiscoverTargets", json!({"discover": true})).await?;
+        let version = v["product"].as_str().unwrap_or("?").replace("HeadlessChrome", "Chrome").replace('/', " ");
+        let b = Arc::new(Browser {
+            cdp,
+            version,
+            name: name.into(),
+            agents: Mutex::default(),
+            turns: Mutex::default(),
+            _tunnel: link.tunnel,
+        });
+        tokio::spawn(listen(Arc::downgrade(&b), events));
+        Ok(b)
+    }
+
+    pub fn alive(&self) -> bool {
+        self.cdp.alive()
+    }
+
+    pub fn agents(&self) -> Vec<AgentInfo> {
+        let mut v: Vec<_> = lock(&self.agents)
+            .iter()
+            .filter_map(|(name, a)| {
+                let t = a.tabs.get(a.current)?;
+                Some(AgentInfo {
+                    name: name.clone(),
+                    tab: t.name.clone(),
+                    tabs: a.tabs.len(),
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                })
+            })
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    fn tab(&self, agent: &str) -> Res<Tab> {
+        let g = lock(&self.agents);
+        let a = g.get(agent).ok_or("no open page: start with open URL")?;
+        a.tabs.get(a.current).cloned().ok_or("no open page: start with open URL".into())
+    }
+
+    async fn new_tab(&self, agent: &str) -> Res<Tab> {
+        // A window of its own, because the browser draws no pictures of a tab that another one hides.
+        let p = json!({"url": "about:blank", "newWindow": true, "background": true});
+        let v = self.cdp.call("", "Target.createTarget", p).await?;
+        let id = v["targetId"].as_str().ok_or("the browser made no tab")?;
+        self.adopt(agent, id).await
+    }
+
+    /// Takes control of a tab and makes it the agent's current one.
+    async fn adopt(&self, agent: &str, target: &str) -> Res<Tab> {
+        let v = self.cdp.call("", "Target.attachToTarget", json!({"targetId": target, "flatten": true})).await?;
+        let session = v["sessionId"].as_str().ok_or("the browser refused the tab")?.to_string();
+        self.cdp.call(&session, "Page.enable", json!({})).await?;
+        // Background tabs otherwise ignore clicks and stop their timers.
+        self.cdp.call(&session, "Emulation.setFocusEmulationEnabled", json!({"enabled": true})).await?;
+        let mut g = lock(&self.agents);
+        let a = g.entry(agent.into()).or_default();
+        a.made += 1;
+        let t = Tab {
+            name: format!("t{}", a.made),
+            target: target.into(),
+            session,
+            url: String::new(),
+            title: String::new(),
+        };
+        a.tabs.push(t.clone());
+        a.current = a.tabs.len() - 1;
+        Ok(t)
+    }
+
+    /// Runs JavaScript in the page's own world, or in ours when `world` is set.
+    async fn js(&self, t: &Tab, expr: String, world: bool) -> Res<Value> {
+        let mut p = json!({"expression": expr, "returnByValue": true, "awaitPromise": true, "userGesture": true});
+        if world {
+            let f = self.cdp.call(&t.session, "Page.getFrameTree", json!({})).await?;
+            let frame = &f["frameTree"]["frame"]["id"];
+            // The browser returns the same world for the same name until the page changes.
+            let w = json!({"frameId": frame, "worldName": "via"});
+            let w = self.cdp.call(&t.session, "Page.createIsolatedWorld", w).await?;
+            p["contextId"] = w["executionContextId"].clone();
+        }
+        let r = self.cdp.call(&t.session, "Runtime.evaluate", p).await?;
+        if let Some(e) = r.get("exceptionDetails") {
+            let x = &e["exception"];
+            let m = x["value"].as_str().or(x["description"].as_str()).or(e["text"].as_str()).unwrap_or("error");
+            return Err(m.lines().next().unwrap_or("error").to_string());
+        }
+        let r = &r["result"];
+        Ok(match r.get("value") {
+            Some(v) => v.clone(),
+            None => r["description"].clone(),
+        })
+    }
+
+    async fn page(&self, t: &Tab, call: &str) -> Res<Value> {
+        self.js(t, format!("{PAGE_JS};globalThis.via.{call}"), true).await
+    }
+
+    /// Waits until the page has loaded, for at most `max`. Returns whether it did.
+    async fn settle(&self, t: &Tab, max: Duration) -> bool {
+        let end = Instant::now() + max;
+        while Instant::now() < end && self.cdp.alive() {
+            // This fails while the page is being replaced.
+            if let Ok(v) = self.js(t, "document.readyState".into(), false).await
+                && v == "complete"
+            {
+                return true;
+            }
+            sleep(Duration::from_millis(60)).await;
+        }
+        false
+    }
+
+    /// Reads the tab's address and title and remembers them for the overview.
+    async fn refresh(&self, agent: &str, t: &Tab) -> (String, String) {
+        let v = self.js(t, "[location.href, document.title]".into(), false).await.unwrap_or_default();
+        let (url, title) = (v[0].as_str().unwrap_or("").to_string(), v[1].as_str().unwrap_or("").to_string());
+        if let Some(a) = lock(&self.agents).get_mut(agent)
+            && let Some(x) = a.tabs.iter_mut().find(|x| x.target == t.target)
+        {
+            (x.url, x.title) = (url.clone(), title.clone());
+        }
+        (url, title)
+    }
+
+    pub async fn run(&self, agent: &str, args: &[String]) -> Res<Out> {
+        let turn = lock(&self.turns).entry(agent.into()).or_default().clone();
+        let _turn = turn.lock().await;
+        let mut r = self.verb(agent, args).await;
+        if let Err(e) = &mut r
+            && e.starts_with("no element ")
+        {
+            e.push_str(&format!("; run via {} snap", self.name));
+        }
+        let notes = lock(&self.agents).get_mut(agent).map(|a| std::mem::take(&mut a.notes)).unwrap_or_default();
+        if !notes.is_empty() {
+            let text = match &mut r {
+                Ok(o) => &mut o.text,
+                Err(e) => e,
+            };
+            text.push('\n');
+            text.push_str(&notes.join("\n"));
+        }
+        r
+    }
+
+    async fn verb(&self, agent: &str, args: &[String]) -> Res<Out> {
+        // Text to type may start with dashes, so only known flags count, and only in their place.
+        let flag = |f: &str| args.iter().skip(1).any(|a| a == f);
+        let arg = |i: usize, what: &str| args.get(i).map(String::as_str).ok_or(format!("missing {what}"));
+        match args.first().map_or("", String::as_str) {
+            "open" => {
+                let url = args.iter().skip(1).find(|a| *a != "--new").ok_or("missing URL")?;
+                let url = full_url(url)?;
+                let t = match self.tab(agent) {
+                    Ok(t) if !flag("--new") => t,
+                    _ => self.new_tab(agent).await?,
+                };
+                let r = self.cdp.call(&t.session, "Page.navigate", json!({"url": url})).await?;
+                if let Some(e) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
+                    return Err(format!("{e} at {url}"));
+                }
+                let done = self.settle(&t, Duration::from_secs(15)).await;
+                let (url, title) = self.refresh(agent, &t).await;
+                let slow = if done { "" } else { " (still loading)" };
+                Ok(format!("ok {} {title:?} {url}{slow}", t.name).into())
+            }
+            "snap" => {
+                let t = self.tab(agent)?;
+                let find: Vec<_> = args.iter().skip(1).filter(|a| *a != "--all").cloned().collect();
+                let find = find.join(" ");
+                let list = self.page(&t, &format!("snap({}, {})", flag("--all"), json!(find))).await?;
+                let (url, title) = self.refresh(agent, &t).await;
+                let none = if find.is_empty() { "nothing to click or fill; try text" } else { "no match; try text" };
+                let list = list.as_str().filter(|s| !s.is_empty()).unwrap_or(none);
+                Ok(format!("{} {title:?} {url}\n{list}", t.name).into())
+            }
+            "text" => {
+                let v = self.page(&self.tab(agent)?, "text()").await?;
+                Ok(v.as_str().unwrap_or("").to_string().into())
+            }
+            "click" => {
+                let r = arg(1, "REF")?;
+                let t = self.tab(agent)?;
+                let p = self.page(&t, &format!("point({})", json!(r))).await?;
+                self.act(agent, &t, async {
+                    let base = json!({"x": p[0], "y": p[1], "button": "left", "clickCount": 1});
+                    for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+                        let mut m = base.clone();
+                        m["type"] = json!(kind);
+                        m["buttons"] = json!(buttons);
+                        if kind == "mouseMoved" {
+                            m["button"] = json!("none");
+                        }
+                        self.cdp.call(&t.session, "Input.dispatchMouseEvent", m).await?;
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            "type" => {
+                let (r, text) = (arg(1, "REF")?, arg(2, "TEXT")?);
+                let enter = args.get(3).is_some_and(|a| a == "--enter");
+                if args.len() > 3 + usize::from(enter) {
+                    return Err("put the text in quotes".into());
+                }
+                let t = self.tab(agent)?;
+                let how = self.page(&t, &format!("fill({}, {})", json!(r), json!(text))).await?;
+                self.act(agent, &t, async {
+                    if how == "type" {
+                        if text.is_empty() {
+                            self.press(&t, "Backspace").await?;
+                        } else {
+                            self.cdp.call(&t.session, "Input.insertText", json!({"text": text})).await?;
+                        }
+                    }
+                    if enter { self.press(&t, "Enter").await } else { Ok(()) }
+                })
+                .await
+            }
+            "key" => {
+                let k = arg(1, "KEY")?;
+                let t = self.tab(agent)?;
+                self.act(agent, &t, self.press(&t, k)).await
+            }
+            "back" | "reload" => {
+                let t = self.tab(agent)?;
+                self.act(agent, &t, async {
+                    if args[0] == "reload" {
+                        return self.cdp.call(&t.session, "Page.reload", json!({})).await.map(drop);
+                    }
+                    let h = self.cdp.call(&t.session, "Page.getNavigationHistory", json!({})).await?;
+                    let i = h["currentIndex"].as_u64().unwrap_or(0) as usize;
+                    let prev = i.checked_sub(1).map(|i| &h["entries"][i]).filter(|e| e["url"] != "about:blank");
+                    let id = &prev.ok_or("nothing to go back to")?["id"];
+                    self.cdp.call(&t.session, "Page.navigateToHistoryEntry", json!({"entryId": id})).await.map(drop)
+                })
+                .await
+            }
+            "wait" => {
+                let what = args.get(1..).unwrap_or_default().join(" ");
+                if what.is_empty() {
+                    return Err("missing TEXT or MS".into());
+                }
+                if let Ok(ms) = what.parse::<u64>() {
+                    sleep(Duration::from_millis(ms.min(60_000))).await;
+                    return Ok("ok".to_string().into());
+                }
+                let t = self.tab(agent)?;
+                let end = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < end {
+                    if self.page(&t, &format!("has({})", json!(what))).await.is_ok_and(|v| v == true) {
+                        self.refresh(agent, &t).await;
+                        return Ok("ok".to_string().into());
+                    }
+                    if !self.alive() {
+                        return Err("lost the browser".into());
+                    }
+                    sleep(Duration::from_millis(150)).await;
+                }
+                Err(format!("no {what:?} on the page in 15 s"))
+            }
+            "eval" => {
+                let code = args.get(1..).unwrap_or_default().join(" ");
+                if code.is_empty() {
+                    return Err("missing JS".into());
+                }
+                let t = self.tab(agent)?;
+                let v = self.js(&t, code, false).await?;
+                self.refresh(agent, &t).await;
+                Ok(match v {
+                    Value::String(s) => s,
+                    v => v.to_string(),
+                }
+                .into())
+            }
+            "shot" => {
+                let t = self.tab(agent)?;
+                let full = flag("--full");
+                let path = args.iter().skip(1).find(|a| *a != "--full");
+                let path = path.cloned().unwrap_or_else(|| format!("via-{agent}-{}.png", t.name));
+                let p = json!({"format": "png", "captureBeyondViewport": full});
+                let mut p = p;
+                if full {
+                    let m = self.cdp.call(&t.session, "Page.getLayoutMetrics", json!({})).await?;
+                    let s = &m["cssContentSize"];
+                    p["clip"] = json!({"x": 0, "y": 0, "width": s["width"], "height": s["height"], "scale": 1});
+                }
+                let r = self.cdp.call(&t.session, "Page.captureScreenshot", p).await?;
+                let data = r["data"].as_str().ok_or("no picture")?.to_string();
+                Ok(Out { text: format!("ok {path}"), file: Some(FileOut { path, data }) })
+            }
+            "tabs" => {
+                let g = lock(&self.agents);
+                let Some(a) = g.get(agent) else { return Ok("no tabs".to_string().into()) };
+                let row = |(i, t): (usize, &Tab)| {
+                    format!("{}{} {:?} {}", if i == a.current { "*" } else { " " }, t.name, t.title, t.url)
+                };
+                Ok(a.tabs.iter().enumerate().map(row).collect::<Vec<_>>().join("\n").into())
+            }
+            "tab" => {
+                let n = arg(1, "TAB")?;
+                let n = format!("t{}", n.trim_start_matches('t'));
+                let t = {
+                    let mut g = lock(&self.agents);
+                    let a = g.get_mut(agent).ok_or("no tabs")?;
+                    a.current = a.tabs.iter().position(|t| t.name == n).ok_or(format!("no tab {n}"))?;
+                    a.tabs[a.current].clone()
+                };
+                // It may share a window with a tab that it opened or that opened it.
+                self.cdp.call("", "Target.activateTarget", json!({"targetId": t.target})).await?;
+                let (url, title) = self.refresh(agent, &t).await;
+                Ok(format!("ok {n} {title:?} {url}").into())
+            }
+            "close" => {
+                let t = self.tab(agent)?;
+                self.cdp.call("", "Target.closeTarget", json!({"targetId": t.target})).await?;
+                self.forget(&t.target);
+                Ok(match self.tab(agent) {
+                    Ok(t) => format!("ok now {} {:?} {}", t.name, t.title, t.url),
+                    Err(_) => "ok no tabs left".into(),
+                }
+                .into())
+            }
+            "quit" => {
+                self.close().await;
+                Ok("ok".to_string().into())
+            }
+            "" => Err("missing command".into()),
+            v => Err(format!("unknown command {v:?}")),
+        }
+    }
+
+    /// Does something that may change the page, waits for it to load, and says where the agent now is.
+    async fn act(&self, agent: &str, t: &Tab, what: impl Future<Output = Res<()>>) -> Res<Out> {
+        let before = self.js(t, "location.href".into(), false).await.unwrap_or_default();
+        what.await?;
+        sleep(Duration::from_millis(120)).await;
+        let now = self.tab(agent).unwrap_or_else(|_| t.clone());
+        let done = self.settle(&now, Duration::from_secs(8)).await;
+        let (url, title) = self.refresh(agent, &now).await;
+        let slow = if done { "" } else { " (still loading)" };
+        Ok(if now.target != t.target {
+            format!("ok new tab {} {title:?} {url}{slow}", now.name)
+        } else if before != url.as_str() {
+            format!("ok nav {title:?} {url}{slow}")
+        } else {
+            format!("ok{slow}")
+        }
+        .into())
+    }
+
+    async fn press(&self, t: &Tab, key: &str) -> Res<()> {
+        let (key, code, vk, text) = key_info(key).ok_or(format!("unknown key {key:?}"))?;
+        let mut m = json!({"type": "keyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk});
+        if !text.is_empty() {
+            m["text"] = json!(text);
+        }
+        self.cdp.call(&t.session, "Input.dispatchKeyEvent", m).await?;
+        let m = json!({"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk});
+        self.cdp.call(&t.session, "Input.dispatchKeyEvent", m).await.map(drop)
+    }
+
+    fn forget(&self, target: &str) {
+        for a in lock(&self.agents).values_mut() {
+            if let Some(i) = a.tabs.iter().position(|t| t.target == target) {
+                a.tabs.remove(i);
+                if a.current >= i {
+                    a.current = a.current.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    pub async fn close(&self) {
+        let _ = self.cdp.call("", "Browser.close", json!({})).await;
+        // The browser answers before it has closed. A new one can't use the profile until then.
+        for _ in 0..100 {
+            if !self.alive() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        sleep(Duration::from_millis(300)).await;
+    }
+
+    /// What snap shows of the agent's current tab, for the overview's light view.
+    pub async fn outline(&self, agent: &str) -> Res<(AgentInfo, String)> {
+        let t = self.tab(agent)?;
+        let v = self.page(&t, "snap(false, '')").await?;
+        let text = v.as_str().filter(|s| !s.is_empty()).unwrap_or("(nothing to click or fill)").to_string();
+        Ok((AgentInfo { name: agent.into(), tab: t.name, tabs: 0, url: t.url, title: t.title }, text))
+    }
+
+    /// A picture of the agent's current tab, for the overview.
+    pub async fn picture(&self, agent: &str) -> Res<(AgentInfo, String)> {
+        let t = self.tab(agent)?;
+        let p = json!({"format": "jpeg", "quality": 70, "optimizeForSpeed": true});
+        let r = self.cdp.call(&t.session, "Page.captureScreenshot", p).await?;
+        let data = r["data"].as_str().ok_or("no picture")?.to_string();
+        Ok((AgentInfo { name: agent.into(), tab: t.name, tabs: 0, url: t.url, title: t.title }, data))
+    }
+}
+
+/// Follows events the browser sends on its own: dialogs, and tabs that pages open or close.
+async fn listen(b: std::sync::Weak<Browser>, mut events: mpsc::UnboundedReceiver<Value>) {
+    while let Some(e) = events.recv().await {
+        let Some(b) = b.upgrade() else { return };
+        let p = e["params"].clone();
+        match e["method"].as_str().unwrap_or("") {
+            // An open dialog stops the page, so none may stay open.
+            "Page.javascriptDialogOpening" => {
+                let session = e["sessionId"].as_str().unwrap_or("").to_string();
+                let kind = p["type"].as_str().unwrap_or("").to_string();
+                let accept = kind == "alert" || kind == "beforeunload";
+                if let Some(a) =
+                    lock(&b.agents).values_mut().find(|a| a.tabs.iter().any(|t| t.session == session))
+                {
+                    let did = if accept { "accepted" } else { "dismissed" };
+                    a.notes.push(format!("{did} {kind}: {}", p["message"].as_str().unwrap_or("")));
+                }
+                tokio::spawn(async move {
+                    b.cdp.call(&session, "Page.handleJavaScriptDialog", json!({"accept": accept})).await
+                });
+            }
+            "Target.targetCreated" => {
+                let i = &p["targetInfo"];
+                let (Some(opener), Some(id), Some("page")) =
+                    (i["openerId"].as_str(), i["targetId"].as_str(), i["type"].as_str())
+                else {
+                    continue;
+                };
+                let owner = lock(&b.agents)
+                    .iter()
+                    .find(|(_, a)| a.tabs.iter().any(|t| t.target == opener))
+                    .map(|(n, _)| n.clone());
+                if let Some(owner) = owner {
+                    let id = id.to_string();
+                    tokio::spawn(async move { b.adopt(&owner, &id).await.map(drop) });
+                }
+            }
+            "Target.targetDestroyed" => b.forget(p["targetId"].as_str().unwrap_or("")),
+            _ => {}
+        }
+    }
+}
+
+/// Completes an address and refuses schemes such as `file:` and `chrome:`, which reach past the web.
+fn full_url(u: &str) -> Res<String> {
+    let low = u.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") || low == "about:blank" {
+        return Ok(u.into());
+    }
+    let host = low.split(['/', '?', '#']).next().unwrap_or("");
+    let (name, port) = host.split_once(':').map_or((host, None), |(n, p)| (n, Some(p)));
+    if name.is_empty() || port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(format!("only http and https pages can be opened, not {u:?}"));
+    }
+    let scheme = if name == "localhost" || name.starts_with("127.") { "http" } else { "https" };
+    Ok(format!("{scheme}://{u}"))
+}
+
+fn key_info(k: &str) -> Option<(&'static str, &'static str, u32, &'static str)> {
+    Some(match k.to_ascii_lowercase().as_str() {
+        "enter" | "return" => ("Enter", "Enter", 13, "\r"),
+        "tab" => ("Tab", "Tab", 9, ""),
+        "escape" | "esc" => ("Escape", "Escape", 27, ""),
+        "backspace" => ("Backspace", "Backspace", 8, ""),
+        "delete" => ("Delete", "Delete", 46, ""),
+        "space" => (" ", "Space", 32, " "),
+        "arrowleft" | "left" => ("ArrowLeft", "ArrowLeft", 37, ""),
+        "arrowup" | "up" => ("ArrowUp", "ArrowUp", 38, ""),
+        "arrowright" | "right" => ("ArrowRight", "ArrowRight", 39, ""),
+        "arrowdown" | "down" => ("ArrowDown", "ArrowDown", 40, ""),
+        "pageup" => ("PageUp", "PageUp", 33, ""),
+        "pagedown" => ("PageDown", "PageDown", 34, ""),
+        "home" => ("Home", "Home", 36, ""),
+        "end" => ("End", "End", 35, ""),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        assert_eq!(full_url("example.com/a").unwrap(), "https://example.com/a");
+        assert_eq!(full_url("localhost:3000").unwrap(), "http://localhost:3000");
+        assert_eq!(full_url("HTTP://x.fi").unwrap(), "HTTP://x.fi");
+        for bad in ["file:///etc/passwd", "chrome://settings", "javascript:alert(1)", "data:text/html,x", ""] {
+            assert!(full_url(bad).is_err(), "{bad}");
+        }
+    }
+}

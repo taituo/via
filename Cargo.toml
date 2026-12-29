@@ -1,0 +1,29 @@
+[package]
+name = "via"
+version = "0.1.0"
+edition = "2024"
+description = "One stateful command between your agents and everything they drive"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/taituo/via"
+homepage = "https://taituo.github.io/via/"
+
+[dependencies]
+base64 = "0.23.1"
+chrono = "0.4.46"
+futures-util = "0.3.34"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ratatui = "0.29"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal"] }
+tokio-tungstenite = "0.26"
+toml = "1.2.3"
+unicode-width = "0.2.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+strip = true
