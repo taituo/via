@@ -238,7 +238,8 @@ impl Browser {
                     Ok(t) if !flag("--new") => t,
                     _ => self.new_tab(agent).await?,
                 };
-                let r = self.cdp.call(&t.session, "Page.navigate", json!({"url": url})).await?;
+                let r = self.cdp.call(&t.session, "Page.navigate", json!({"url": url})).await;
+                let r = r.map_err(|e| format!("{e}: {url}; it should look like https://example.com/page"))?;
                 if let Some(e) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
                     return Err(format!("{e} at {url}"));
                 }
@@ -264,19 +265,19 @@ impl Browser {
             "click" => {
                 let r = arg(1, "REF")?;
                 let t = self.tab(agent)?;
-                let p = self.page(&t, &format!("point({})", json!(r))).await?;
+                let mut p = self.page(&t, &format!("point({})", json!(r))).await?;
                 self.act(agent, &t, async {
-                    let base = json!({"x": p[0], "y": p[1], "button": "left", "clickCount": 1});
-                    for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
-                        let mut m = base.clone();
-                        m["type"] = json!(kind);
-                        m["buttons"] = json!(buttons);
-                        if kind == "mouseMoved" {
-                            m["button"] = json!("none");
+                    for _ in 0..3 {
+                        self.press_mouse(&t, &p).await?;
+                        // An error here means that the click took the page away.
+                        let landed = self.page(&t, "landed()").await;
+                        if landed.map_or(true, |l| l != false) {
+                            return Ok(());
                         }
-                        self.cdp.call(&t.session, "Input.dispatchMouseEvent", m).await?;
+                        sleep(Duration::from_millis(150)).await;
+                        p = self.page(&t, &format!("point({})", json!(r))).await?;
                     }
-                    Ok(())
+                    Err(format!("{r} keeps moving, so the click missed it"))
                 })
                 .await
             }
@@ -340,7 +341,8 @@ impl Browser {
                     }
                     sleep(Duration::from_millis(150)).await;
                 }
-                Err(format!("no {what:?} on the page in {} s", self.limit.as_secs()))
+                let (url, title) = self.refresh(agent, &t).await;
+                Err(format!("no {what:?} in {} s on {title:?} {url}", self.limit.as_secs()))
             }
             "eval" => {
                 let code = args.get(1..).unwrap_or_default().join(" ");
@@ -409,7 +411,7 @@ impl Browser {
                 Ok("ok".to_string().into())
             }
             "" => Err("missing command".into()),
-            v => Err(format!("unknown command {v:?}")),
+            v => Err(format!("unknown command {v:?}; run via {} help", self.name)),
         }
     }
 
@@ -430,6 +432,14 @@ impl Browser {
             format!("ok{slow}")
         }
         .into())
+    }
+
+    async fn press_mouse(&self, t: &Tab, at: &Value) -> Res<()> {
+        for (kind, button, buttons) in [("mouseMoved", "none", 0), ("mousePressed", "left", 1), ("mouseReleased", "left", 0)] {
+            let m = json!({"type": kind, "x": at[0], "y": at[1], "button": button, "buttons": buttons, "clickCount": 1});
+            self.cdp.call(&t.session, "Input.dispatchMouseEvent", m).await?;
+        }
+        Ok(())
     }
 
     async fn press(&self, t: &Tab, key: &str) -> Res<()> {

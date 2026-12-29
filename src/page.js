@@ -75,6 +75,12 @@ globalThis.via ||= (() => {
     return s;
   };
   const inside = (e, hit) => { for (let n = hit; n; n = n.parentNode || n.host) if (n === e) return true; return false; };
+  // Whether the last click got to its element. Pages move things while the mouse is down.
+  let aim = null;
+  for (const type of ['mousedown', 'click']) addEventListener(type, ev => {
+    const hit = ev.composedPath()[0];
+    if (aim && (inside(aim.e, hit) || hit.closest?.('label')?.control === aim.e)) aim[type] = true;
+  }, true);
   return {
     snap(all, find) {
       find = find.toLowerCase();
@@ -101,7 +107,15 @@ globalThis.via ||= (() => {
       while (hit?.shadowRoot) { const h = hit.shadowRoot.elementFromPoint(x, y); if (!h || h === hit) break; hit = h; }
       const viaLabel = hit?.closest?.('label')?.control === e;
       if (hit && !inside(e, hit) && !viaLabel) throw `${ref} is covered by <${hit.tagName.toLowerCase()}> "${clean(hit.innerText, 40)}"`;
+      aim = { e, x: r.x, y: r.y };
       return [x, y];
+    },
+    // False when the click missed and is worth another try. A press that opens or removes something is fine.
+    landed() {
+      const a = aim; aim = null;
+      if (!a || a.click || !a.e.isConnected || !visible(a.e)) return true;
+      const r = [...a.e.getClientRects()].find(r => r.width && r.height) || a.e.getBoundingClientRect();
+      return !!a.mousedown && Math.abs(r.x - a.x) < 1 && Math.abs(r.y - a.y) < 1;
     },
     fill(ref, text) {
       const e = get(ref, true);

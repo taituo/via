@@ -12,7 +12,7 @@ const HOME: &str = r#"<title>Koti</title><h1>Kauppa</h1>
 <button onclick="alert('moi')">Varoita</button>
 <div style="position:relative"><button>Alla</button><div style="position:absolute;inset:0;background:#fff">peitto</div></div>
 <button style="display:none">Piilossa</button>
-<p><b style="margin-right:9px">Yksi</b><i>kaksi</i><i>kolme</i></p><button>Kaksi samaa</button><button>Kaksi samaa</button><my-x></my-x><script>customElements.define('my-x',class extends HTMLElement{constructor(){super();
+<p><b style="margin-right:9px">Yksi</b><i>kaksi</i><i>kolme</i></p><br><input aria-label="Siirto" onfocus="k.style.marginLeft='0'" onblur="k.style.marginLeft='300px'"><button id="k" onclick="this.textContent='Osui'">Karkaa</button><button>Kaksi samaa</button><button>Kaksi samaa</button><my-x></my-x><script>customElements.define('my-x',class extends HTMLElement{constructor(){super();
 this.attachShadow({mode:'open'}).innerHTML='<button onclick="this.textContent=\'Varjo ok\'">Varjo</button>'}})
 setTimeout(()=>document.body.append('myöhässä'),900)</script>"#;
 
@@ -112,6 +112,11 @@ fn drives_a_browser() {
     v.ok("a", &["web", "type", "nimi", "Aino"]);
     assert!(v.ok("a", &["web", "snap", "nimi"]).contains("= \"Aino\""));
     v.ok("a", &["web", "type", "Nimi", ""]);
+
+    // This button jumps aside when the mouse goes down, because the field loses its focus.
+    v.ok("a", &["web", "type", "Siirto", "x"]);
+    v.ok("a", &["web", "click", "Karkaa"]);
+    assert!(v.ok("a", &["web", "snap", "osui"]).contains("Osui"));
 
     // Clicks reach the page's own scripts, also inside a shadow root.
     v.ok("a", &["web", "click", &v.find("a", "\"Paina\"")]);
