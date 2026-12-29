@@ -139,7 +139,7 @@ fn window(url: &str) -> Result<tokio::process::Child, String> {
     tokio::process::Command::new(bin)
         .arg(format!("--app=file://{}", file.display()))
         .arg(format!("--user-data-dir={}", config::home().join("profiles").join(".panel").display()))
-        .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-background-networking"])
+        .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-background-networking", "--disable-features=Translate"])
         // Nothing is signed in here, so the system's keychain is left alone.
         .args(["--password-store=basic", "--use-mock-keychain", "--window-size=1500,950"])
         .stdin(Stdio::null())
