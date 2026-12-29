@@ -298,15 +298,23 @@ fn serves_the_window() {
         return;
     }
     assert!(v.err("a", &["panel", "--view", "x=file:///etc/passwd"]).contains("not an http"));
-    let mut p = Command::new(env!("CARGO_BIN_EXE_via"))
+    struct Ends(std::process::Child);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let p = Command::new(env!("CARGO_BIN_EXE_via"))
         .args(["panel", "--no-open", "--view", "extra=http://127.0.0.1:9/"])
         .env("VIA_HOME", &home)
         .env_remove("VIA_SOCK")
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    let mut p = Ends(p);
     let mut at = String::new();
-    std::io::BufRead::read_line(&mut std::io::BufReader::new(p.stdout.take().unwrap()), &mut at).unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(p.0.stdout.take().unwrap()), &mut at).unwrap();
     let at = at.trim().to_string();
     let (host, key) = at.strip_prefix("http://").unwrap().split_once("/?k=").unwrap();
     let get = |path: &str, head: &str| {
@@ -328,8 +336,11 @@ fn serves_the_window() {
 
     // One agent uses the window to take over the page of another.
     v.ok("w", &["web", "open", &at]);
-    v.ok("w", &["web", "wait", "web / a"]);
-    v.ok("w", &["web", "click", "web / a"]);
+    let picked = (0..30).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        v.run("w", &["web", "click", "web / a"]).0 == 0
+    });
+    assert!(picked);
     v.ok("w", &["web", "wait", "Koti"]);
     v.ok("w", &["web", "wait", "600"]);
     v.ok("w", &["web", "click", "Take over"]);
@@ -338,6 +349,4 @@ fn serves_the_window() {
     v.ok("w", &["web", "eval", &js]);
     v.ok("a", &["web", "wait", "Painettu"]);
     assert!(v.ok("a", &["log"]).contains("click on a's page"));
-    let _ = p.kill();
-    let _ = p.wait();
 }

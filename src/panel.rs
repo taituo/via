@@ -2,6 +2,7 @@
 //! It lives as long as its window. The page is served on the loopback only, to whoever has the key.
 use crate::config;
 use crate::proto::Request;
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -138,7 +139,9 @@ fn window(url: &str) -> Result<tokio::process::Child, String> {
     tokio::process::Command::new(bin)
         .arg(format!("--app=file://{}", file.display()))
         .arg(format!("--user-data-dir={}", config::home().join("profiles").join(".panel").display()))
-        .args(["--no-first-run", "--no-default-browser-check", "--window-size=1500,950"])
+        .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-background-networking"])
+        // Nothing is signed in here, so the system's keychain is left alone.
+        .args(["--password-store=basic", "--use-mock-keychain", "--window-size=1500,950"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -163,7 +166,7 @@ async fn client(mut c: TcpStream, gate: Arc<Gate>, page: Arc<str>) {
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\
          Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-         img-src data:; connect-src data: ws://{}; frame-src http: https:; frame-ancestors 'none'\r\n\r\n{body}",
+         img-src data:; connect-src ws://{}; frame-src http: https:; frame-ancestors 'none'\r\n\r\n{body}",
         body.len(),
         gate.host
     );
@@ -194,6 +197,21 @@ async fn socket(c: TcpStream, gate: Arc<Gate>) {
     gate.pages.fetch_sub(1, Ordering::Relaxed);
 }
 
+/// Takes the picture out of a frame.
+fn split(l: String) -> (String, Option<Vec<u8>>) {
+    const KEY: &str = "\"jpeg\":\"";
+    if !l.starts_with("{\"ev\":\"frame\"") {
+        return (l, None);
+    }
+    // A quote inside a title is escaped, so only the real key matches.
+    let Some(a) = l.find(KEY).map(|i| i + KEY.len()) else { return (l, None) };
+    let Some(b) = l[a..].find('"').map(|i| i + a).filter(|b| *b > a) else { return (l, None) };
+    match base64::engine::general_purpose::STANDARD.decode(&l[a..b]) {
+        Ok(j) => (format!("{}{}", &l[..a], &l[b..]), Some(j)),
+        Err(_) => (l, None),
+    }
+}
+
 async fn join(ws: tokio_tungstenite::WebSocketStream<TcpStream>) {
     // Starts the daemon if it has gone.
     let up = tokio::task::spawn_blocking(|| crate::connect().map(drop)).await;
@@ -210,7 +228,16 @@ async fn join(ws: tokio_tungstenite::WebSocketStream<TcpStream>) {
     loop {
         tokio::select! {
             l = lines.next_line() => match l {
-                Ok(Some(l)) => if tx.send(Message::text(l)).await.is_err() { return },
+                Ok(Some(l)) => {
+                    // The picture follows its description as bytes, which costs the page far less than text.
+                    let (l, jpeg) = split(l);
+                    if tx.send(Message::text(l)).await.is_err() {
+                        return;
+                    }
+                    if let Some(j) = jpeg && tx.send(Message::binary(j)).await.is_err() {
+                        return;
+                    }
+                }
                 _ => return,
             },
             m = rx.next() => match m {
