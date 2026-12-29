@@ -49,6 +49,22 @@ Via also runs on the host itself, with browsers of its own. `via share HOST` is 
 the other direction: agents on the host reach this machine's browsers with
 `VIA_SOCK=~/.via/shared.sock via web open example.com`.
 
+## Follow and take over
+
+Put a browser on a remote desktop and give the address of the desktop:
+
+```sh
+via add desk --rex rex.example.ts.net --headed --env DISPLAY=:1 --view https://desk.example/
+via watch desk
+```
+
+The window shows the desktop and nothing else. Via doesn't touch its picture or input, so it is
+as smooth as the desktop is; [voxl](https://github.com/tembo/voxl) gives 60 pictures a second.
+
+To take over, use the page. A click, a key or the wheel stops the agent. It waits until you have
+been still for 10 seconds (`--hold`), is told that the page may have changed, and must look at it
+before it can act again.
+
 ## Scripts
 
 `click` and `type` take an element's whole name as well as a ref. Refs change when a
@@ -113,7 +129,7 @@ same commands as one MCP tool:
 {"mcpServers": {"via": {"command": "via", "args": ["mcp"]}}}
 ```
 
-## Watching
+## In the terminal
 
 In Rex, `via pane` opens the overview beside the pane you are in. `via` or `via ui` shows a live picture of the page, the agents, and what they
 did. In a terminal with
@@ -123,17 +139,6 @@ and only the changed parts go to the terminal.
 `z` gives the picture the whole pane, and `v` switches to a text outline, which suits slow
 connections. `Tab` picks an
 agent. `via log` prints the latest commands.
-
-`via panel` opens the same view in a window of its own. Each agent has a pointer with its
-name that shows where it clicks and types. **Take over** lets you click, scroll and
-type on an agent's page, and **Give back** returns it. Any web page can sit beside it, such as a
-remote desktop that is viewed in a browser:
-
-```sh
-via panel --view desk=https://desk.example:8443/
-```
-
-The window is served on 127.0.0.1 only, to a key that changes every time.
 
 ## Transcripts
 

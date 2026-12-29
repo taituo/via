@@ -71,7 +71,7 @@ pub fn clock(ms: i64, f: &str) -> String {
 pub fn run(light: bool) -> Result<(), String> {
     let mut sock = crate::connect()?;
     crate::send(&mut sock, &Request::Watch)?;
-    crate::send(&mut sock, &Request::Focus { on: None, light, smooth: false })?;
+    crate::send(&mut sock, &Request::Focus { on: None, light })?;
     let (tx, rx) = mpsc::channel();
     let (r, t) = (BufReader::new(sock.try_clone().map_err(|e| e.to_string())?), tx.clone());
     std::thread::spawn(move || {
@@ -142,7 +142,7 @@ pub fn run(light: bool) -> Result<(), String> {
                         end = Some(Ok(()));
                     }
                     if (&st.focus, st.light) != (&old.0, old.1) {
-                        let _ = crate::send(&mut sock, &Request::Focus { on: st.focus.clone(), light: st.light, smooth: false });
+                        let _ = crate::send(&mut sock, &Request::Focus { on: st.focus.clone(), light: st.light });
                     }
                 }
             }
@@ -688,7 +688,6 @@ mod tests {
                     title: "日本語".repeat(40),
                     jpeg: String::new(),
                     outline: String::new(),
-                    point: None,
                 };
                 s.frame = Some((f, RgbImage::new(1280, 800)));
             }

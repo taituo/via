@@ -30,6 +30,12 @@ pub struct Target {
     /// Seconds to wait for the browser to start, a page to load, or a text to appear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
+    /// Seconds that an agent keeps still after a person has used its page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<u64>,
+    /// The address of a remote desktop that shows the browser, for via watch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
     /// Environment variables for the browser or driver, such as DISPLAY.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -38,6 +44,9 @@ pub struct Target {
 impl Target {
     pub fn limit(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.timeout.unwrap_or(15))
+    }
+    pub fn hold(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.hold.unwrap_or(10))
     }
     pub fn session(&self) -> &str {
         self.session.as_deref().unwrap_or(SESSION)
@@ -62,6 +71,8 @@ impl Default for Target {
             args: vec![],
             session: None,
             timeout: None,
+            hold: None,
+            view: None,
             env: BTreeMap::new(),
         }
     }

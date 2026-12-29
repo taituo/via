@@ -134,7 +134,8 @@ via show yle --on vps          <u># loaded by the browser on another host</u></c
 </div></section>
 
 <section id="rex"><h2>Made for Rex, not tied to it</h2><div>
-<pre class="cmd"><code>via pane                       <u># the overview, in a pane beside this one</u>
+<pre class="cmd"><code>via watch desk                 <u># the desktop itself; use it and the agent keeps still</u>
+via pane                       <u># the overview, in a pane beside this one</u>
 via add vps --rex HOST         <u># headless Chrome on a remote Rex host</u>
 via share HOST                 <u># agents on the host use this machine's browser</u></code></pre>
 <p>The remote browser listens on the host's loopback only. Rex carries it to a private Unix socket here, so no debugging port faces the network. Without Rex, local browsers and drivers work in any terminal.</p>

@@ -215,12 +215,6 @@ impl Driver {
     pub async fn close(&self) {
         each!(self, d => d.close().await)
     }
-    pub fn point(&self, agent: &str) -> Option<(u64, f64, f64)> {
-        match self {
-            Driver::Browser(b) => b.point(agent),
-            Driver::Program(_) => None,
-        }
-    }
     /// The agent's view: what it is, and either a picture or an outline.
     pub async fn view(&self, agent: &str, light: bool) -> Result<(AgentInfo, String, String), String> {
         match self {

@@ -97,7 +97,23 @@ async fn local(name: &str, t: &Target) -> Result<Link, String> {
     Err(format!("the browser didn't open its debugging port in {} s", t.limit().as_secs()))
 }
 
-pub fn find_local() -> Option<PathBuf> {
+/// Opens an address in a window without tabs. Its own profile keeps the sign-in to a remote desktop.
+pub fn window(url: &str) -> Result<(), String> {
+    let bin = find_local().ok_or(format!("no Chrome or Chromium found; open {url} yourself"))?;
+    std::process::Command::new(bin)
+        .args(FLAGS.iter().filter(|f| !f.starts_with("--remote-debugging")))
+        .arg(format!("--app={url}"))
+        .arg(format!("--user-data-dir={}", crate::config::home().join("profiles").join(".watch").display()))
+        .args(["--window-size=1440,840", "--disable-features=Translate"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+fn find_local() -> Option<PathBuf> {
     let apps = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",

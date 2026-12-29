@@ -2,11 +2,10 @@
 use crate::cdp::{Cdp, lock};
 use crate::config::Target;
 use crate::host;
-use crate::proto::{AgentInfo, FileOut, Hand};
+use crate::proto::{AgentInfo, FileOut};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::sleep;
@@ -38,13 +37,18 @@ pub struct Browser {
     limit: Duration,
     agents: Mutex<HashMap<String, Agent>>,
     /// Lets each agent run one command at a time.
+    /// Tabs on which an agent acts right now. Input at other times comes from a person.
+    acting: Mutex<HashSet<String>>,
+    /// When a person last used an agent's page, until the agent has looked at it again.
+    hands: Mutex<HashMap<String, Instant>>,
+    hold: Duration,
+    /// Tabs that were open from the start and have been given out.
+    claimed: Mutex<HashSet<String>>,
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The tab that sends pictures of itself, and its latest one.
     cast: Mutex<Option<Cast>>,
     /// Tells the daemon that there is a new picture.
     fresh: Arc<Notify>,
-    /// For each agent, where it last clicked or typed.
-    points: Mutex<HashMap<String, (u64, f64, f64)>>,
     _tunnel: Option<tokio::process::Child>,
 }
 
@@ -58,7 +62,6 @@ struct Cast {
 
 /// How long the browser waits for the answer to a picture, which sets its pace. It has about three on
 /// the way at a time. What an agent does shows at once, and a page that keeps moving slows down.
-pub static SMOOTH: AtomicUsize = AtomicUsize::new(0); // watchers that want every picture
 const QUICK: Duration = Duration::from_millis(40);
 const STEADY: Duration = Duration::from_millis(500);
 
@@ -91,6 +94,10 @@ impl From<String> for Out {
     }
 }
 
+/// Tells when somebody uses the page. Only that it happened leaves the page, not what was typed.
+const HANDS_JS: &str = "for (const k of ['mousedown', 'wheel', 'keydown', 'touchstart'])
+  addEventListener(k, e => { if (e.isTrusted) viaHand(''); }, { capture: true, passive: true });";
+
 type Res<T> = Result<T, String>;
 
 impl Browser {
@@ -107,10 +114,13 @@ impl Browser {
             name: name.into(),
             limit: t.limit(),
             agents: Mutex::default(),
+            acting: Mutex::default(),
+            hands: Mutex::default(),
+            hold: t.hold(),
+            claimed: Mutex::default(),
             turns: Mutex::default(),
             cast: Mutex::default(),
             fresh,
-            points: Mutex::default(),
             _tunnel: link.tunnel,
         });
         tokio::spawn(listen(Arc::downgrade(&b), events));
@@ -146,6 +156,17 @@ impl Browser {
     }
 
     async fn new_tab(&self, agent: &str) -> Res<Tab> {
+        // A new browser has an empty window, which would otherwise stay in a person's way.
+        let v = self.cdp.call("", "Target.getTargets", json!({})).await?;
+        for i in v["targetInfos"].as_array().into_iter().flatten() {
+            let empty = matches!(i["url"].as_str(), Some("about:blank" | "chrome://newtab/" | "chrome://new-tab-page/"));
+            if let (true, Some("page"), None, Some(id)) = (empty, i["type"].as_str(), i["openerId"].as_str(), i["targetId"].as_str()) {
+                let taken = lock(&self.agents).values().any(|a| a.tabs.iter().any(|t| t.target == id));
+                if !taken && lock(&self.claimed).insert(id.into()) {
+                    return self.adopt(agent, id).await;
+                }
+            }
+        }
         // A window of its own, because the browser draws no pictures of a tab that another one hides.
         let p = json!({"url": "about:blank", "newWindow": true, "background": true});
         let v = self.cdp.call("", "Target.createTarget", p).await?;
@@ -158,6 +179,11 @@ impl Browser {
         let v = self.cdp.call("", "Target.attachToTarget", json!({"targetId": target, "flatten": true})).await?;
         let session = v["sessionId"].as_str().ok_or("the browser refused the tab")?.to_string();
         self.cdp.call(&session, "Page.enable", json!({})).await?;
+        self.cdp.call(&session, "Runtime.enable", json!({})).await?;
+        let p = json!({"name": "viaHand", "executionContextName": "via"});
+        self.cdp.call(&session, "Runtime.addBinding", p).await?;
+        let p = json!({"source": HANDS_JS, "worldName": "via", "runImmediately": true});
+        self.cdp.call(&session, "Page.addScriptToEvaluateOnNewDocument", p).await?;
         // Background tabs otherwise ignore clicks and stop their timers.
         self.cdp.call(&session, "Emulation.setFocusEmulationEnabled", json!({"enabled": true})).await?;
         let mut g = lock(&self.agents);
@@ -233,7 +259,10 @@ impl Browser {
     pub async fn run(&self, agent: &str, args: &[String]) -> Res<Out> {
         let turn = lock(&self.turns).entry(agent.into()).or_default().clone();
         let _turn = turn.lock().await;
-        let mut r = self.verb(agent, args).await;
+        let mut r = match self.yield_to_person(agent, args.first().map_or("", String::as_str)).await {
+            Ok(()) => self.verb(agent, args).await,
+            Err(e) => Err(e),
+        };
         if let Err(e) = &mut r
             && (e.starts_with("no element ") || e.starts_with("no field "))
         {
@@ -249,6 +278,27 @@ impl Browser {
             text.push_str(&notes.join("\n"));
         }
         r
+    }
+
+    /// A person who uses the page has it until they stop. What the agent planned may no longer fit
+    /// then, so it has to look first.
+    async fn yield_to_person(&self, agent: &str, verb: &str) -> Res<()> {
+        let last = || lock(&self.hands).get(agent).map(|t| t.elapsed());
+        let Some(ago) = last() else { return Ok(()) };
+        if matches!(verb, "snap" | "rows" | "text" | "shot" | "wait" | "tabs") {
+            if ago >= self.hold && !matches!(verb, "wait" | "tabs") {
+                lock(&self.hands).remove(agent);
+            }
+            return Ok(());
+        }
+        let end = Instant::now() + Duration::from_secs(60);
+        while last().is_some_and(|t| t < self.hold) {
+            if Instant::now() > end {
+                return Err(format!("a person is using this page, so nothing was done; {} is theirs until they stop, so try again later", self.name));
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        Err(format!("a person used this page, so nothing was done; look at it with via {} snap, then go on", self.name))
     }
 
     async fn verb(&self, agent: &str, args: &[String]) -> Res<Out> {
@@ -318,7 +368,6 @@ impl Browser {
                 let mut p = self.page(&t, &format!("point({})", json!(r))).await?;
                 self.act(agent, &t, async {
                     for _ in 0..3 {
-                        self.mark(agent, &p);
                         self.press_mouse(&t, &p).await?;
                         // An error here means that the click took the page away.
                         let landed = self.page(&t, "landed()").await;
@@ -340,9 +389,6 @@ impl Browser {
                 }
                 let t = self.tab(agent)?;
                 let how = self.page(&t, &format!("fill({}, {})", json!(r), json!(text))).await?;
-                if SMOOTH.load(Ordering::Relaxed) > 0 && let Ok(p) = self.page(&t, &format!("spot({})", json!(r))).await {
-                    self.mark(agent, &p);
-                }
                 self.act(agent, &t, async {
                     if how == "type" {
                         if text.is_empty() {
@@ -472,8 +518,11 @@ impl Browser {
     /// Does something that may change the page, waits for it to load, and says where the agent now is.
     async fn act(&self, agent: &str, t: &Tab, what: impl Future<Output = Res<()>>) -> Res<Out> {
         let before = self.js(t, "location.href".into(), false).await.unwrap_or_default();
-        what.await?;
+        lock(&self.acting).insert(t.session.clone());
+        let done = what.await;
         sleep(Duration::from_millis(120)).await;
+        lock(&self.acting).remove(&t.session);
+        done?;
         let now = self.tab(agent).unwrap_or_else(|_| t.clone());
         let done = self.settle(&now, Duration::from_secs(8)).await;
         let (url, title) = self.refresh(agent, &now).await;
@@ -486,44 +535,6 @@ impl Browser {
             format!("ok{slow}")
         }
         .into())
-    }
-
-    /// Passes on what a person does to the picture of an agent's page.
-    pub async fn hand(&self, agent: &str, h: &Hand) -> Res<()> {
-        let t = self.tab(agent)?;
-        let place = async |x: f64, y: f64| {
-            let v = self.cdp.call(&t.session, "Page.getLayoutMetrics", json!({})).await?;
-            let v = &v["cssVisualViewport"];
-            let on = |f: f64, side: &str| f.clamp(0.0, 1.0) * v[side].as_f64().unwrap_or(0.0);
-            Res::Ok((on(x, "clientWidth"), on(y, "clientHeight")))
-        };
-        match h {
-            Hand::Click { x, y } => {
-                let (x, y) = place(*x, *y).await?;
-                self.press_mouse(&t, &json!([x, y])).await
-            }
-            Hand::Scroll { x, y, by } => {
-                let (x, y) = place(*x, *y).await?;
-                let m = json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": by});
-                self.cdp.call(&t.session, "Input.dispatchMouseEvent", m).await.map(drop)
-            }
-            Hand::Text { text } => self.cdp.call(&t.session, "Input.insertText", json!({"text": text})).await.map(drop),
-            Hand::Key { key } => self.press(&t, key).await,
-        }
-    }
-
-    /// Notes where an agent acts, so that a watcher sees it at once.
-    fn mark(&self, agent: &str, p: &Value) {
-        if let (Some(x), Some(y)) = (p[2].as_f64(), p[3].as_f64()) {
-            let mut g = lock(&self.points);
-            let n = g.get(agent).map_or(0, |p| p.0) + 1;
-            g.insert(agent.into(), (n, x, y));
-            self.fresh.notify_one();
-        }
-    }
-
-    pub fn point(&self, agent: &str) -> Option<(u64, f64, f64)> {
-        lock(&self.points).get(agent).copied()
     }
 
     async fn press_mouse(&self, t: &Tab, at: &Value) -> Res<()> {
@@ -586,9 +597,6 @@ impl Browser {
             c.burst = (if c.burst.0 >= 6 && c.burst.1.elapsed() < Duration::from_secs(2) { 6 } else { 0 }, Instant::now());
         }
         c.burst.0 += 1;
-        if SMOOTH.load(Ordering::Relaxed) > 0 {
-            return Some(Duration::ZERO);
-        }
         Some(if c.burst.0 > 6 { STEADY } else { QUICK })
     }
 
@@ -644,6 +652,15 @@ async fn listen(b: std::sync::Weak<Browser>, mut events: mpsc::UnboundedReceiver
                         let p = json!({"sessionId": p["sessionId"]});
                         b.cdp.call(&session, "Page.screencastFrameAck", p).await
                     });
+                }
+            }
+            "Runtime.bindingCalled" if p["name"] == "viaHand" => {
+                let session = e["sessionId"].as_str().unwrap_or("");
+                if !lock(&b.acting).contains(session) {
+                    let who = lock(&b.agents).iter().find(|(_, a)| a.tabs.iter().any(|t| t.session == session)).map(|(n, _)| n.clone());
+                    if let Some(who) = who {
+                        lock(&b.hands).insert(who, Instant::now());
+                    }
                 }
             }
             // An open dialog stops the page, so none may stay open.

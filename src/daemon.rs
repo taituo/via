@@ -105,7 +105,7 @@ impl Daemon {
                 true => Response { out: "ok".into(), ..Default::default() },
                 false => fail(1, "no such run in progress"),
             },
-            Ok(Request::Focus { .. } | Request::End { .. } | Request::Hand { .. }) => fail(2, "this needs a connection of its own"),
+            Ok(Request::Focus { .. } | Request::End { .. }) => fail(2, "this needs a connection of its own"),
             Err(e) => fail(2, &format!("bad request: {e}")),
         };
         let stop = matches!(serde_json::from_str(&line), Ok(Request::Stop));
@@ -115,34 +115,6 @@ impl Daemon {
         if stop {
             self.stop.notify_one();
         }
-    }
-
-    /// Does what a person does in the window. Clicks and keys such as Enter are logged, typed text is not.
-    async fn hand(&self, (target, agent): (String, String), hand: Hand) {
-        let slot = lock(&self.slots).get(&target).cloned();
-        let Some(Driver::Browser(b)) = slot.and_then(|s| lock(&s.shown).1.clone()) else { return };
-        let start = Instant::now();
-        let r = b.hand(&agent, &hand).await;
-        let cmd = match &hand {
-            Hand::Click { .. } => format!("click on {agent}'s page"),
-            Hand::Key { key } if key == "Enter" => format!("key Enter on {agent}'s page"),
-            _ if r.is_err() => "input".into(),
-            _ => return,
-        };
-        let e = Entry {
-            id: self.next.fetch_add(1, Ordering::Relaxed),
-            at: chrono::Utc::now().timestamp_millis(),
-            agent: "you".into(),
-            target,
-            cmd: clean(&cmd, 160),
-            status: if r.is_ok() { Status::Ok } else { Status::Err },
-            result: r.err().map(|m| clean(&hide_queries(&m), 160)).unwrap_or_default(),
-            ms: start.elapsed().as_millis() as u64,
-            session: None,
-            run: None,
-        };
-        self.record(&e);
-        self.keep(&e);
     }
 
     fn halt(&self, run: u64) -> bool {
@@ -207,18 +179,7 @@ impl Daemon {
         mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
         mut w: tokio::net::unix::OwnedWriteHalf,
     ) {
-        // In a task of its own, one after another, so that a slow page doesn't hold up the pictures.
-        let (hands, mut todo) = tokio::sync::mpsc::unbounded_channel();
-        let d = self.clone();
-        tokio::spawn(async move {
-            while let Some((on, hand)) = todo.recv().await {
-                d.hand(on, hand).await;
-            }
-        });
         let mut rx = self.events.subscribe();
-        let mut smooth = Smooth(false);
-        // For a watcher that isn't smooth: when the last picture went out, and the one that waits.
-        let (mut sent, mut held) = (Instant::now(), None::<String>);
         let mut first: Vec<Event> = lock(&self.history).iter().cloned().map(Event::Entry).collect();
         first.push(Event::Targets { list: self.targets() });
         for e in first {
@@ -232,34 +193,19 @@ impl Daemon {
             tokio::select! {
                 l = lines.next_line() => match l {
                     Ok(Some(l)) => match serde_json::from_str(&l) {
-                        Ok(Request::Focus { on, light, smooth: s }) => {
-                            smooth.set(s);
+                        Ok(Request::Focus { on, light }) => {
                             self.light.store(light, Ordering::Relaxed);
                             *lock(&self.focus) = on;
                             lock(&self.last_picture).clear();
                             self.fresh.notify_one();
                         }
                         Ok(Request::Halt { run }) => drop(self.halt(run)),
-                        Ok(Request::Hand { on, hand }) => drop(hands.send((on, hand))),
                         _ => {}
                     },
                     _ => return,
                 },
-                _ = tokio::time::sleep_until((sent + THIN).into()), if held.is_some() => {
-                    let e = held.take().unwrap_or_default();
-                    sent = Instant::now();
-                    if w.write_all(e.as_bytes()).await.is_err() { return }
-                },
                 e = rx.recv() => match e {
-                    Ok(e) if !smooth.0 && e.starts_with("{\"ev\":\"frame\"") && sent.elapsed() < THIN => held = Some(e.to_string()),
-                    Ok(e) => {
-                        if e.starts_with("{\"ev\":\"frame\"") {
-                            (sent, held) = (Instant::now(), None);
-                        }
-                        if w.write_all(e.as_bytes()).await.is_err() {
-                            return;
-                        }
-                    }
+                    Ok(e) => if w.write_all(e.as_bytes()).await.is_err() { return },
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => return,
                 },
@@ -400,7 +346,6 @@ impl Daemon {
 
     /// Sends pictures of the page in focus, but only while someone watches and only when it changed.
     async fn pictures(self: Arc<Self>) {
-        let mut held: (Option<(String, String)>, Instant) = (None, Instant::now());
         loop {
             let _ = tokio::time::timeout(Duration::from_millis(900), self.fresh.notified()).await;
             if self.events.receiver_count() == 0 {
@@ -411,26 +356,14 @@ impl Daemon {
                 }
                 continue;
             }
-            let picked = lock(&self.focus).clone();
-            let mut on = picked.clone().or_else(|| lock(&self.latest).clone());
-            // With several agents at work, a person needs a moment with each.
-            let calm = picked.is_none() && crate::browser::SMOOTH.load(Ordering::Relaxed) > 0;
-            if calm && held.0.is_some() && held.0 != on && held.1.elapsed() < DWELL {
-                on = held.0.clone();
-            } else if held.0 != on {
-                held = (on.clone(), Instant::now());
-            }
+            let on = lock(&self.focus).clone().or_else(|| lock(&self.latest).clone());
             let Some((target, agent)) = on else { continue };
             let slot = lock(&self.slots).get(&target).cloned();
             let Some(b) = slot.and_then(|s| lock(&s.shown).1.clone()).filter(|b| b.alive()) else { continue };
             let light = self.light.load(Ordering::Relaxed);
-            let Ok((i, jpeg, outline)) = b.view(&agent, light).await else {
-                held.0 = None;
-                continue;
-            };
-            let point = b.point(&agent);
+            let Ok((i, jpeg, outline)) = b.view(&agent, light).await else { continue };
             {
-                let key = format!("{target}/{agent}/{}/{}/{point:?}/{jpeg}{outline}", i.tab, i.url);
+                let key = format!("{target}/{agent}/{}/{}/{jpeg}{outline}", i.tab, i.url);
                 let mut last = lock(&self.last_picture);
                 if *last == key {
                     continue;
@@ -438,36 +371,9 @@ impl Daemon {
                 *last = key;
             }
             let (tab, url, title) = (i.tab, short_url(&i.url), i.title);
-            self.send(&Event::Frame(Frame { target, agent, tab, url, title, jpeg, outline, point }));
-            if crate::browser::SMOOTH.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            self.send(&Event::Frame(Frame { target, agent, tab, url, title, jpeg, outline }));
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    }
-}
-
-/// How long the window stays with an agent before it follows another.
-const DWELL: Duration = Duration::from_secs(3);
-
-/// The least time between two pictures for a watcher that isn't smooth.
-const THIN: Duration = Duration::from_millis(250);
-
-/// Counts a smooth watcher for as long as it is connected.
-struct Smooth(bool);
-
-impl Smooth {
-    fn set(&mut self, on: bool) {
-        if on != self.0 {
-            self.0 = on;
-            let n = &crate::browser::SMOOTH;
-            if on { n.fetch_add(1, Ordering::Relaxed) } else { n.fetch_sub(1, Ordering::Relaxed) };
-        }
-    }
-}
-
-impl Drop for Smooth {
-    fn drop(&mut self) {
-        self.set(false);
     }
 }
 
