@@ -74,6 +74,46 @@ globalThis.via ||= (() => {
     }
     return s;
   };
+  // innerText leaves out what components keep in shadow roots, so pages made of them are read node by node.
+  const within = function* (root) { for (const e of root.querySelectorAll('*')) { yield e; if (e.shadowRoot) yield* within(e.shadowRoot); } };
+  const SKIP = 'script,style,noscript,template,svg,iframe,select,textarea', ASIDE = 'nav,footer,[role=navigation],[role=contentinfo],[role=dialog]';
+  const composed = (top, main) => {
+    let s = '', last = null;
+    const r = document.createRange(), box = (t, end) => { r.selectNodeContents(t); const b = r.getClientRects(); return b[end ? b.length - 1 : 0]; };
+    const line = () => { s = s.replace(/[ \t]+$/, ''); if (s && !s.endsWith('\n')) s += '\n'; };
+    const read = n => {
+      if (n.nodeType === 3) {
+        const by = n.parentElement || n.parentNode.host;
+        if (getComputedStyle(by).visibility !== 'visible') return;
+        const t = n.data.replace(/\s+/g, ' ');
+        if (t.trim() && last && !/(^|\s)$/.test(s) && !t.startsWith(' ')) {
+          const a = box(last, true), b = box(n, false);
+          if (a && b && b.left - a.right > 2 && b.top < a.bottom && b.bottom > a.top) s += ' ';
+        }
+        if (t.trim()) last = n;
+        s += /(^|\s)$/.test(s) ? t.trimStart() : t;
+        return;
+      }
+      if (n.nodeType !== 1 || n.matches(SKIP) || main && n !== top && n.matches(ASIDE)) return;
+      if (n.tagName === 'BR') { s += '\n'; return; }
+      const d = getComputedStyle(n).display;
+      if (d === 'none') return;
+      const block = !/^(inline|contents|ruby)/.test(d) && d !== 'table-cell', apart = /^(inline-|table-cell)/.test(d);
+      if (block) line(); else if (apart && !/(^|\s)$/.test(s)) s += ' ';
+      const kids = n.tagName === 'SLOT' && n.assignedNodes().length ? n.assignedNodes() : (n.shadowRoot || n).childNodes;
+      for (const k of kids) read(k);
+      if (/^(P|H[1-6])$/.test(n.tagName)) { line(); if (s) s += '\n'; } else if (block) line(); else if (apart && !/\s$/.test(s)) s += ' ';
+    };
+    read(top);
+    return s;
+  };
+  const text = main => {
+    const all = [...within(document)];
+    if (!all.some(e => e.shadowRoot)) return spaced(main && longest(all, e => e.innerText) || document.body);
+    return composed(main && longest(all, composed) || document.body, main);
+  };
+  const longest = (all, read) => all.filter(e => e.matches('article,main,[role=main]') && visible(e))
+    .map(e => [e, read(e).trim().length]).filter(([, n]) => n).sort((a, b) => b[1] - a[1])[0]?.[0];
   const inside = (e, hit) => { for (let n = hit; n; n = n.parentNode || n.host) if (n === e) return true; return false; };
   // Whether the last click got to its element. Pages move things while the mouse is down.
   let aim = null;
@@ -169,7 +209,7 @@ globalThis.via ||= (() => {
       out.sort((a, b) => a.at.compareDocumentPosition(b.at) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
       return out.map(({ name, rows }) => ({ name: name || clean(document.title, 60), rows }));
     },
-    text(main) { return spaced(main && [...document.querySelectorAll('article,main,[role=main]')].filter(visible).sort((a, b) => b.innerText.length - a.innerText.length)[0] || document.body).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim(); },
+    text(main) { return text(main).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim(); },
     point(ref) {
       const e = get(ref); e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       if (!visible(e)) throw `${ref} is not visible`;

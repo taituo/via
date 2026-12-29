@@ -7,6 +7,8 @@ use ratatui::crossterm::event::{self, Event as Term, KeyCode, KeyEventKind, KeyM
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -28,6 +30,12 @@ pub struct Row {
     pub time: String,
     #[serde(default)]
     pub more: Vec<String>,
+    /// Its place on the page.
+    #[serde(skip)]
+    nth: usize,
+    /// It was not there the last time this panel was open.
+    #[serde(skip)]
+    new: bool,
 }
 
 /// `panel.toml` in an add-on's folder.
@@ -40,6 +48,8 @@ struct Panel {
     target: Option<String>,
     /// Seconds between refreshes.
     every: Option<u64>,
+    /// The line on a row's page after which the preview starts.
+    after: Option<String>,
 }
 
 enum Job {
@@ -47,10 +57,33 @@ enum Job {
     Read(String),
 }
 
+/// An answer carries the number of its job, so that one nobody waits for any more is dropped.
 enum Msg {
     Term(Term),
-    Rows(String, Result<Vec<Section>, String>),
-    Text(String, Result<String, String>),
+    Rows(u64, Result<Vec<Section>, String>),
+    Text(u64, String, Result<String, String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sort {
+    /// What is new first, then the page's own order.
+    New,
+    Cheap,
+    Dear,
+    Recent,
+    Name,
+}
+
+impl Sort {
+    fn label(self) -> &'static str {
+        match self {
+            Sort::New => "new first",
+            Sort::Cheap => "cheapest",
+            Sort::Dear => "dearest",
+            Sort::Recent => "latest",
+            Sort::Name => "name",
+        }
+    }
 }
 
 struct State {
@@ -68,6 +101,19 @@ struct State {
     error: String,
     loaded: i64,
     every: Option<u64>,
+    sort: Sort,
+    preview: bool,
+    /// Whether the preview had room when the panel was last drawn.
+    beside: bool,
+    /// The pages behind the rows, as far as they have been read.
+    texts: HashMap<String, Result<String, String>>,
+    /// A row to open as soon as its page has been read.
+    want: Option<String>,
+    reload: bool,
+    /// Every address this panel has shown, and those from before it was opened.
+    seen: HashSet<String>,
+    before: Option<HashSet<String>>,
+    after: Option<String>,
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -90,7 +136,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let s = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
         toml::from_str(&s).map_err(|e| format!("{}: {e}", f.display()))?
     } else {
-        Panel { title: None, url: what.clone(), target: None, every: None }
+        Panel { title: None, url: what.clone(), target: None, every: None, after: None }
     };
     let q = rest.join(" ");
     if p.url.contains("{q}") == q.is_empty() {
@@ -117,7 +163,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
         error: String::new(),
         loaded: 0,
         every: every.or(p.every),
+        sort: Sort::New,
+        preview: true,
+        beside: false,
+        texts: HashMap::new(),
+        want: None,
+        reload: false,
+        seen: HashSet::new(),
+        before: None,
+        after: p.after,
     };
+    let memory = memory(&url);
+    if let Some(old) = std::fs::read_to_string(&memory).ok().and_then(|s| serde_json::from_str::<HashSet<String>>(&s).ok()) {
+        st.seen = old.clone();
+        st.before = Some(old);
+    }
     drop(crate::connect()?);
 
     let (tx, rx) = mpsc::channel();
@@ -132,15 +192,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     });
     // A name of its own, so that two panels don't share a tab.
     let agent = format!("show-{}", std::process::id());
-    let start = |st: &mut State, job: Job| {
+    let mut job = 0;
+    let mut start = |st: &mut State, what: Job| {
+        job += 1;
+        let id = job;
         st.busy = true;
         st.error.clear();
         let (tx, agent, target, url) = (tx.clone(), agent.clone(), st.target.clone(), url.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(match job {
+            let _ = tx.send(match what {
                 Job::Load => {
                     let r = via(&agent, &target, &["open", &url]).and_then(|_| via(&agent, &target, &["rows", "--json"]));
-                    Msg::Rows(target, r.and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())))
+                    Msg::Rows(id, r.and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())))
                 }
                 Job::Read(u) => {
                     // A tab of its own keeps the list where it was.
@@ -149,64 +212,83 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         let _ = via(&agent, &target, &["close"]);
                         t
                     });
-                    Msg::Text(u, r)
+                    Msg::Text(id, u, r)
                 }
             });
         });
+        id
     };
-    start(&mut st, Job::Load);
+    let mut now = start(&mut st, Job::Load);
     let mut used = vec![st.target.clone()];
     let mut last = Instant::now();
+    let mut moved = Instant::now();
     let end = loop {
         if let Err(e) = term.draw(|f| draw(f.buffer_mut(), &mut st)) {
             break Err(e.to_string());
         }
-        let m = rx.recv_timeout(Duration::from_millis(if st.busy { 120 } else { 1000 }));
+        let next = if st.busy || moved.elapsed() < REST { 120 } else { 1000 };
+        let m = rx.recv_timeout(Duration::from_millis(next));
         match m {
-            Ok(Msg::Term(t)) => match st.input(&t) {
-                Do::Quit => break Ok(()),
-                Do::Load => {
-                    if !used.contains(&st.target) {
-                        used.push(st.target.clone());
+            Ok(Msg::Term(t)) => {
+                moved = Instant::now();
+                match st.input(&t) {
+                    Do::Quit => break Ok(()),
+                    Do::Load => {
+                        if !used.contains(&st.target) {
+                            used.push(st.target.clone());
+                        }
+                        last = Instant::now();
+                        now = start(&mut st, Job::Load);
                     }
-                    last = Instant::now();
-                    start(&mut st, Job::Load);
-                }
-                Do::Read(u) => start(&mut st, Job::Read(u)),
-                Do::Open(u) => {
-                    let bin = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-                    let r = Command::new(bin).arg(u).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-                    if let Err(e) = r {
-                        st.error = format!("{bin}: {e}");
+                    Do::Open(u) => {
+                        let bin = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                        let r = Command::new(bin).arg(u).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                        if let Err(e) = r {
+                            st.error = format!("{bin}: {e}");
+                        }
                     }
+                    Do::Nothing => {}
                 }
-                Do::Nothing => {}
-            },
-            // An answer from a target that is no longer the chosen one is dropped.
-            Ok(Msg::Rows(t, r)) if t == st.target => {
+            }
+            Ok(Msg::Rows(id, r)) if id == now => {
                 st.busy = false;
                 match r {
-                    Ok(s) => st.fill(s),
+                    Ok(s) => {
+                        st.fill(s);
+                        if let Err(e) = remember(&memory, &st.seen) {
+                            st.error = format!("{}: {e}", memory.display());
+                        }
+                    }
                     Err(e) => st.error = e,
                 }
+            }
+            Ok(Msg::Text(id, u, r)) => {
+                if id == now {
+                    st.busy = false;
+                }
+                if st.texts.len() >= 200 {
+                    st.texts.clear();
+                }
+                st.texts.insert(u, r);
             }
             Ok(Msg::Rows(..)) => {}
-            Ok(Msg::Text(u, r)) => {
-                st.busy = false;
-                match r {
-                    Ok(t) => {
-                        let title = st.rows().iter().find(|r| r.url == u).map_or(u, |r| r.title.clone());
-                        st.page = Some((title, t, 0));
-                    }
-                    Err(e) => st.error = e,
-                }
-            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break Ok(()),
         }
-        if st.every.is_some_and(|n| last.elapsed().as_secs() >= n) && !st.busy && st.page.is_none() {
+        st.open_wanted();
+        if st.busy {
+            continue;
+        }
+        let due = st.every.is_some_and(|n| last.elapsed().as_secs() >= n) && st.page.is_none();
+        if let Some(u) = st.want.clone() {
+            now = start(&mut st, Job::Read(u));
+        } else if due || std::mem::take(&mut st.reload) {
             last = Instant::now();
-            start(&mut st, Job::Load);
+            now = start(&mut st, Job::Load);
+        } else if moved.elapsed() >= REST
+            && let Some(u) = st.unread()
+        {
+            now = start(&mut st, Job::Read(u));
         }
     };
     ratatui::restore();
@@ -215,6 +297,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
         while via(&agent, &t, &["close"]).is_ok_and(|s| s != "ok no tabs left") {}
     }
     end
+}
+
+/// How long a row is chosen before its page is read, so that moving past rows loads nothing.
+const REST: Duration = Duration::from_millis(400);
+
+/// Where a panel keeps the addresses it has shown.
+fn memory(url: &str) -> PathBuf {
+    // FNV-1a, because the name has to stay the same from one version of via to the next.
+    let h = url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    config::home().join("seen").join(format!("{h:016x}.json"))
+}
+
+fn remember(f: &std::path::Path, seen: &HashSet<String>) -> Result<(), String> {
+    let dir = f.parent().ok_or("no folder")?;
+    let new = f.with_extension(format!("{}.new", std::process::id()));
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(&new, serde_json::to_string(seen).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::rename(&new, f).map_err(|e| e.to_string())
 }
 
 /// Runs one command and returns its answer without the prefix that errors carry.
@@ -252,11 +352,47 @@ fn amount(s: &str) -> Option<f64> {
     format!("{whole}.{cents}").parse().ok()
 }
 
+/// Roughly how many minutes ago "56 min", "1 t", "12:05", "eilen" or "24.12." was.
+fn age(s: &str, now: chrono::NaiveDateTime) -> Option<i64> {
+    use chrono::{Datelike, Timelike};
+    let s = s.to_lowercase();
+    let n: Vec<i64> = s.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse().ok()).collect();
+    let today = i64::from(now.hour() * 60 + now.minute());
+    let days = if s.starts_with("eilen") || s.starts_with("yesterday") { 1 } else { 0 };
+    if days == 1 || s.starts_with("tänään") || s.starts_with("today") {
+        return Some(days * 1440 + if let [h, m, ..] = n[..] { today - h * 60 - m } else { 0 });
+    }
+    let unit: String = s.chars().filter(|c| c.is_alphabetic()).collect();
+    if unit.is_empty() {
+        if s.matches('.').count() == 2 {
+            let (d, m) = (*n.first()?, *n.get(1)?);
+            let year = n.get(2).map_or(now.year(), |y| if *y < 100 { 2000 + *y as i32 } else { *y as i32 });
+            let on = |y| chrono::NaiveDate::from_ymd_opt(y, m as u32, d as u32);
+            // Without a year, a date still to come is last year's.
+            let day = on(year).filter(|d| n.len() > 2 || *d <= now.date()).or_else(|| on(year - 1))?;
+            return Some((now.date() - day).num_days() * 1440);
+        }
+        let [h, m] = n[..] else { return None };
+        return Some((today - h * 60 - m).rem_euclid(1440));
+    }
+    let unit = unit.trim_end_matches("ago");
+    let each = match unit {
+        "s" | "second" | "seconds" => 0,
+        "m" | "min" | "minute" | "minutes" => 1,
+        "t" | "h" | "hour" | "hours" => 60,
+        "d" | "pv" | "day" | "days" => 1440,
+        "vk" | "week" | "weeks" => 7 * 1440,
+        "kk" | "month" | "months" => 30 * 1440,
+        "year" | "years" => 365 * 1440,
+        _ => return None,
+    };
+    Some(n.first()? * each)
+}
+
 enum Do {
     Nothing,
     Quit,
     Load,
-    Read(String),
     Open(String),
 }
 
@@ -272,8 +408,71 @@ impl State {
                 }
             }
         }
+        let before = self.before.as_ref();
+        for (n, r) in self.sections.iter_mut().flat_map(|s| &mut s.rows).enumerate() {
+            (r.nth, r.new) = (n, before.is_some_and(|b| !b.contains(&r.url)));
+            self.seen.insert(r.url.clone());
+        }
+        // The first time a panel is open, only what a refresh brings is new.
+        if self.before.is_none() && !self.seen.is_empty() {
+            self.before = Some(self.seen.clone());
+        }
+        self.order();
         self.at = old.and_then(|u| self.rows().iter().position(|r| r.url == u)).unwrap_or(0);
         self.loaded = chrono::Utc::now().timestamp_millis();
+    }
+
+    fn order(&mut self) {
+        let (sort, now) = (self.sort, chrono::Local::now().naive_local());
+        for s in &mut self.sections {
+            s.rows.sort_by(|a, b| {
+                // What has no price or time comes last, whichever way the rest goes.
+                let price = |r: &Row, down: f64| amount(&r.price).map_or(f64::INFINITY, |p| p * down);
+                match sort {
+                    Sort::New => b.new.cmp(&a.new),
+                    Sort::Cheap => price(a, 1.0).total_cmp(&price(b, 1.0)),
+                    Sort::Dear => price(a, -1.0).total_cmp(&price(b, -1.0)),
+                    Sort::Recent => age(&a.time, now).unwrap_or(i64::MAX).cmp(&age(&b.time, now).unwrap_or(i64::MAX)),
+                    Sort::Name => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+                }
+                .then(a.nth.cmp(&b.nth))
+            });
+        }
+    }
+
+    /// The orders that make sense for these rows.
+    fn sorts(&self) -> Vec<Sort> {
+        let rows = || self.sections.iter().flat_map(|s| &s.rows);
+        let mut v = vec![Sort::New];
+        if rows().any(|r| amount(&r.price).is_some()) {
+            v.extend([Sort::Cheap, Sort::Dear]);
+        }
+        if rows().any(|r| !r.time.is_empty()) {
+            v.push(Sort::Recent);
+        }
+        v.push(Sort::Name);
+        v
+    }
+
+    /// The chosen row's address, if its preview shows and its page has not been read.
+    fn unread(&self) -> Option<String> {
+        let u = &self.rows().get(self.at)?.url;
+        (self.preview && self.beside && self.page.is_none() && !self.texts.contains_key(u)).then(|| u.clone())
+    }
+
+    fn open_wanted(&mut self) {
+        let Some(r) = self.want.as_ref().and_then(|u| self.texts.get(u)).cloned() else { return };
+        let u = self.want.take().unwrap_or_default();
+        match r {
+            Ok(t) => {
+                let title = self.rows().iter().find(|r| r.url == u).map_or(u, |r| r.title.clone());
+                self.page = Some((title, t, 0));
+            }
+            Err(e) => {
+                self.texts.remove(&u);
+                self.error = e;
+            }
+        }
     }
 
     fn hit(&self, r: &Row) -> bool {
@@ -326,13 +525,20 @@ impl State {
             KeyCode::Char('q') => return Do::Quit,
             KeyCode::Esc => self.filter.clear(),
             KeyCode::Char('/') => self.typing = true,
-            KeyCode::Char('r') if !self.busy => return Do::Load,
+            KeyCode::Char('r') => self.reload = true,
+            KeyCode::Char('p') => self.preview = !self.preview,
+            KeyCode::Char('s') => {
+                let v = self.sorts();
+                self.sort = v[v.iter().position(|s| *s == self.sort).map_or(0, |i| (i + 1) % v.len())];
+                self.order();
+                self.at = 0;
+            }
             KeyCode::Char('t') if self.targets.len() > 1 => {
                 let i = self.targets.iter().position(|t| *t == self.target).unwrap_or(0);
                 self.target = self.targets[(i + 1) % self.targets.len()].clone();
                 return Do::Load;
             }
-            KeyCode::Enter | KeyCode::Right if !self.busy => return url.map_or(Do::Nothing, Do::Read),
+            KeyCode::Enter | KeyCode::Right => self.want = url,
             KeyCode::Char('o') => return url.map_or(Do::Nothing, Do::Open),
             _ => {}
         }
@@ -356,7 +562,11 @@ fn draw(b: &mut Buffer, s: &mut State) {
         (_, t) => format!("● {} {} ", s.target, clock(t, "%H:%M")),
     };
     let r = put_right(b, a.width, 0, &state, fg(if s.busy { WARN } else { OK }));
-    put(b, x, 0, r.saturating_sub(x + 1), &s.title, bold(SNOW));
+    let x = put(b, x, 0, r.saturating_sub(x + 1), &s.title, bold(SNOW));
+    let fresh = s.sections.iter().flat_map(|s| &s.rows).filter(|r| r.new).count();
+    if fresh > 0 {
+        put(b, x + 2, 0, r.saturating_sub(x + 3), &format!("● {fresh} new"), bold(EMBER));
+    }
     let body = Rect { y: 2, height: a.height - 3, ..a };
     let foot = a.height - 1;
     if let Some((title, text, at)) = &mut s.page {
@@ -369,7 +579,7 @@ fn draw(b: &mut Buffer, s: &mut State) {
     } else if s.typing || !s.filter.is_empty() {
         put(b, 1, foot, a.width - 1, &format!("/{}{}", s.filter, if s.typing { "▏" } else { "   esc clear" }), fg(EMBER));
     } else {
-        put(b, 1, foot, a.width - 1, "enter read  o browser  / filter  t target  r refresh  q quit", fg(FOG));
+        put(b, 1, foot, a.width - 1, &format!("s sort: {}  enter read  o browser  p preview  / filter  t target  r refresh  q quit", s.sort.label()), fg(FOG));
     }
     if s.sections.is_empty() {
         let m = if s.busy { "Taking the page apart…" } else { "No lists on this page. Try: via TARGET text" };
@@ -381,7 +591,48 @@ fn draw(b: &mut Buffer, s: &mut State) {
     let market = prices.len() * 2 > s.rows().len();
     let used = if market && body.height > 14 { market_top(b, body, prices) } else { 0 };
     let body = Rect { y: body.y + used, height: body.height - used, ..body };
-    lists(b, body, s, market);
+    // The preview goes beside the list in a wide pane and below it in a tall one.
+    let (mut list, mut side) = (body, Rect::default());
+    if body.width >= 100 {
+        list.width = body.width * 3 / 5;
+        side = Rect { x: body.x + list.width + 1, width: body.width - list.width - 1, ..body };
+    } else if body.height >= 20 {
+        list.height = body.height * 3 / 5;
+        side = Rect { y: body.y + list.height + 1, height: body.height - list.height - 1, ..body };
+    }
+    s.beside = side.height > 0;
+    if s.preview && s.beside {
+        peek(b, side, s);
+        lists(b, list, s, market);
+    } else {
+        lists(b, body, s, market);
+    }
+}
+
+/// The chosen row in full, with the start of the page behind it.
+fn peek(b: &mut Buffer, a: Rect, s: &State) {
+    let rows = s.rows();
+    let Some(r) = rows.get(s.at) else { return };
+    let i = panel(b, a, "Preview", "", false);
+    let w = (i.width as usize).min(88);
+    let facts: Vec<&str> = [r.price.as_str(), &r.time].into_iter().chain(r.more.iter().map(String::as_str)).filter(|f| !f.is_empty()).collect();
+    let mut lines: Vec<(String, Style)> = wrap(&r.title, w).into_iter().map(|l| (l, bold(SNOW))).collect();
+    lines.extend(wrap(&facts.join(" · "), w).into_iter().map(|l| (l, fg(OK))));
+    lines.push((String::new(), fg(FOG)));
+    match s.texts.get(&r.url) {
+        // What stands before the title on the page is seldom about the row, and the title is already there.
+        Some(Ok(t)) => {
+            let line = |want: &str, within| t.lines().take(within).position(|l| clean(l).trim() == want).map(|n| n + 1);
+            let at = s.after.as_ref().and_then(|a| line(a, usize::MAX)).or_else(|| line(&r.title, 30)).unwrap_or(0);
+            let rest: Vec<&str> = t.lines().skip(at).filter(|l| !l.trim().is_empty()).collect();
+            lines.extend(wrap(&rest.join("\n"), w).into_iter().map(|l| (l, fg(SNOW))));
+        }
+        Some(Err(e)) => lines.extend(wrap(e, w).into_iter().map(|l| (l, fg(WARN)))),
+        None => lines.push(("Reading the page…".into(), fg(FOG))),
+    }
+    for ((l, st), y) in lines.iter().zip(i.y..i.bottom()) {
+        put(b, i.x, y, i.width, l, *st);
+    }
 }
 
 /// How many, how much, and how the prices spread.
@@ -462,7 +713,10 @@ fn lists(b: &mut Buffer, a: Rect, s: &mut State, market: bool) {
                 let on = *n == s.at;
                 b.set_style(all, Style::new().bg(if on { RIDGE } else { ICE }));
                 put(b, a.x, y, 1, if on { "▌" } else { " " }, fg(EMBER));
-                let mut x = a.x + 2;
+                if r.new {
+                    put(b, a.x + 1, y, 1, "●", bold(EMBER));
+                }
+                let mut x = a.x + 3;
                 if market {
                     put_right(b, x + price, y, &r.price, bold(OK));
                     x += price + 2;
@@ -534,13 +788,49 @@ mod tests {
     }
 
     #[test]
+    fn sorts_and_marks_what_is_new() {
+        let row = |t: &str, p: &str, w: &str| Row { title: t.into(), url: format!("https://x.fi/{t}"), price: p.into(), time: w.into(), ..Row::default() };
+        let page = || vec![Section { name: String::new(), rows: vec![row("b", "300 €", "2 t"), row("c", "", ""), row("a", "1 200 €", "5 min")] }];
+        let mut s = State {
+            title: String::new(), target: "web".into(), targets: vec![], sections: vec![], at: 0, top: 0, page: None,
+            filter: String::new(), typing: false, busy: false, error: String::new(), loaded: 0, every: None,
+            sort: Sort::New, preview: true, beside: true, texts: HashMap::new(), want: None, reload: false,
+            seen: HashSet::new(), before: None, after: None,
+        };
+        let names = |s: &State| s.rows().iter().map(|r| r.title.clone()).collect::<String>();
+        s.fill(page());
+        assert_eq!(names(&s), "bca");
+        assert!(s.rows().iter().all(|r| !r.new));
+        let mut more = page();
+        more[0].rows.push(row("d", "50 €", "1 min"));
+        s.fill(more);
+        assert_eq!(names(&s), "dbca");
+        let key = |c| Term::Key(KeyCode::Char(c).into());
+        for want in ["dbac", "abdc", "dabc", "abcd", "dbca"] {
+            s.input(&key('s'));
+            assert_eq!(names(&s), want, "{:?}", s.sort);
+        }
+        assert_eq!(s.unread().as_deref(), Some("https://x.fi/d"));
+        s.input(&Term::Key(KeyCode::Enter.into()));
+        s.texts.insert("https://x.fi/d".into(), Ok("teksti".into()));
+        s.open_wanted();
+        assert_eq!(s.page, Some(("d".into(), "teksti".into(), 0)));
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).and_then(|d| d.and_hms_opt(12, 0, 0)).unwrap();
+        for (t, m) in [("56 min", 56), ("1 t", 60), ("2 hours ago", 120), ("11:30", 30), ("eilen", 1440), ("31.12.", 2880), ("24.12.2025", 9 * 1440)] {
+            assert_eq!(age(t, now), Some(m), "{t}");
+        }
+    }
+
+    #[test]
     fn draws_any_size() {
-        let row = |p: &str| Row { title: "Pitkä otsikko ".repeat(9), url: "https://x.fi/".into(), price: p.into(), time: "12:05".into(), more: vec!["Espoo".into()] };
+        let row = |p: &str| Row { title: "Pitkä otsikko ".repeat(9), url: "https://x.fi/".into(), price: p.into(), time: "12:05".into(), more: vec!["Espoo".into()], nth: 0, new: p.is_empty() };
         for price in ["", "20 €"] {
             let mut s = State {
                 title: "tori / x".into(), target: "web".into(), targets: vec!["web".into()], at: 7, top: 0, page: None,
                 sections: vec![Section { name: "Lista".into(), rows: (0..30).map(|_| row(price)).collect() }],
                 filter: String::new(), typing: false, busy: false, error: String::new(), loaded: 1, every: None,
+                sort: Sort::New, preview: true, beside: false, texts: HashMap::new(), want: None, reload: false,
+                seen: HashSet::new(), before: None, after: None,
             };
             for w in (1..200).step_by(23) {
                 for h in 1..40 {

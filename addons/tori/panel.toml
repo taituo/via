@@ -1,3 +1,4 @@
 title = "Tori"
 url = "https://www.tori.fi/recommerce/forsale/search?q={q}&sort=PUBLISHED_DESC"
 every = 300
+after = "Tuotteen kuvaus"

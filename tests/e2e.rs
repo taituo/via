@@ -108,6 +108,8 @@ fn drives_a_browser() {
 
     // Words that only the page's styles set apart stay apart, and snap can search.
     assert!(v.ok("a", &["web", "text"]).contains("Yksi kaksikolme"));
+    // Text inside components counts too.
+    assert!(v.ok("a", &["web", "text"]).contains("Varjo"));
     let found = v.ok("a", &["web", "snap", "toinen"]);
     assert!(found.lines().count() == 2 && found.contains("Toinen sivu"), "{found}");
     assert!(v.ok("a", &["web", "help"]).contains("click REF"));

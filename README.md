@@ -103,7 +103,9 @@ via show https://github.com/trending --on vps --every 600
 ```
 
 If most rows have a price, you get the market template with a price chart, otherwise the
-news template. `Enter` reads the page behind a row, `o` opens it in your own browser, `/`
+news template. `s` sorts by price, time or name. What has come since you last had the panel
+open is marked and goes first. The preview reads the page behind the row you stop at (`p`
+hides it), `Enter` opens that text in full, `o` opens the page in your own browser, `/`
 filters, and `t` moves the panel to the next browser, here or on another host.
 `via web rows` gives agents the same lists as text or `--json`. Pages without lists of
 links, and some unusual ones, come out empty or in odd pieces; `via web text` still works.
@@ -114,7 +116,7 @@ An add-on is a folder in `~/.via/addons`:
 
 | File | Use |
 |---|---|
-| `panel.toml` | `via show NAME [WORDS]`: `title`, `url` with `{q}` for the words, `target`, `every` |
+| `panel.toml` | `via show NAME [WORDS]`: `title`, `url` with `{q}` for the words, `target`, `every`, and `after`, the line on a row's page after which the preview starts |
 | `SCRIPT.sh` | `via run NAME/SCRIPT [ARG...]`: plain via commands |
 | `SKILL.md` | tells an agent when to use them |
 
