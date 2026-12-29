@@ -45,7 +45,7 @@ footer{margin:0 var(--pad);padding:2rem 0 3rem;border-top:1px solid var(--ridge)
 </style>
 </head>
 <body>
-<header><b>via</b><a href="#drivers">Drivers</a><a href="#rex">Rex</a><a href="#limits">Limits</a><a href="https://github.com/taituo/via">GitHub</a></header>
+<header><b>via</b><a href="#drivers">Drivers</a><a href="#panels">Panels</a><a href="#rex">Rex</a><a href="#limits">Limits</a><a href="https://github.com/taituo/via">GitHub</a></header>
 <main>
 <div class="hero">
 <h1>One stateful command between agents and everything they drive</h1>
@@ -119,6 +119,18 @@ e1 link "Learn more"
 <pre class="cmd"><code><u>→</u> {"id":1,"agent":"codex","args":["sql","select 1"]}
 <u>←</u> {"id":1,"ok":true,"text":"1"}</code></pre>
 <p><a href="https://github.com/taituo/via/blob/main/docs/DRIVERS.md">Write a driver</a></p>
+</div></section>
+
+<section id="panels"><h2>Pages without the browser</h2><div>
+<p>Via takes a page apart and draws its lists as a terminal panel. It finds them by their shape, so it needs no rules for each site. Prices get a chart. Enter reads an article as text.</p>
+<pre class="cmd"><code>via show https://news.ycombinator.com
+via show tori macbook          <u># a saved panel with a search</u>
+via show yle --on vps          <u># loaded by the browser on another host</u></code></pre>
+<p>Press <code>t</code> and the same panel moves to the next browser, here or remote. Agents get the same lists with <code>via web rows</code>.</p>
+</div></section>
+
+<section><h2>Scripts you can watch</h2><div>
+<p>A skill is a folder with a <code>SKILL.md</code> and a shell script of via commands, so any agent can use it. <code>via run tori/search "macbook"</code> runs it as one unit: the overview shows each step as it happens, and <code>x</code> stops it.</p>
 </div></section>
 
 <section id="rex"><h2>Made for Rex, not tied to it</h2><div>

@@ -65,7 +65,7 @@ fn call(agent: &str, p: &Value) -> Value {
     let args: Vec<String> = a["args"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(Into::into)).collect();
     let r = match (p["name"].as_str(), a["target"].as_str()) {
         (Some("via"), Some(target)) if !args.is_empty() => {
-            let req = Request::Run { agent: agent.into(), target: target.into(), args, session: crate::trace::session() };
+            let req = Request::Run { agent: agent.into(), target: target.into(), args, session: crate::trace::session(), run: None };
             crate::connect().and_then(|s| crate::ask(s, &req))
         }
         (Some("via"), _) => Err("target and args are required".into()),

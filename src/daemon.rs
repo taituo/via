@@ -35,6 +35,8 @@ struct Daemon {
     fresh: Notify,
     last_picture: Mutex<String>,
     stop: Notify,
+    /// Runs in progress, with what stops them.
+    runs: Mutex<HashMap<u64, Arc<Notify>>>,
 }
 
 pub async fn serve() -> Result<(), String> {
@@ -60,6 +62,7 @@ pub async fn serve() -> Result<(), String> {
         fresh: Notify::new(),
         last_picture: Mutex::default(),
         stop: Notify::new(),
+        runs: Mutex::default(),
     });
     tokio::spawn(d.clone().pictures());
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -83,7 +86,10 @@ impl Daemon {
         let mut lines = BufReader::new(r).lines();
         let Ok(Some(line)) = lines.next_line().await else { return };
         let resp = match serde_json::from_str::<Request>(&line) {
-            Ok(Request::Run { agent, target, args, session }) => self.run(agent, target, args, session).await,
+            Ok(Request::Run { agent, target, args, session, run }) => {
+                self.run(agent, target, args, session, run).await
+            }
+            Ok(Request::Begin { agent, name, args }) => return self.whole(agent, name, args, lines, w).await,
             Ok(Request::Watch) => return self.watch(lines, w).await,
             Ok(Request::Stop) => {
                 let slots: Vec<_> = lock(&self.slots).values().cloned().collect();
@@ -95,7 +101,11 @@ impl Daemon {
                 }
                 Response { out: "ok".into(), ..Default::default() }
             }
-            Ok(Request::Focus { .. }) => fail(2, "focus needs a watch connection"),
+            Ok(Request::Halt { run }) => match self.halt(run) {
+                true => Response { out: "ok".into(), ..Default::default() },
+                false => fail(1, "no such run in progress"),
+            },
+            Ok(Request::Focus { .. } | Request::End { .. }) => fail(2, "this needs a connection of its own"),
             Err(e) => fail(2, &format!("bad request: {e}")),
         };
         let stop = matches!(serde_json::from_str(&line), Ok(Request::Stop));
@@ -105,6 +115,63 @@ impl Daemon {
         if stop {
             self.stop.notify_one();
         }
+    }
+
+    fn halt(&self, run: u64) -> bool {
+        lock(&self.runs).remove(&run).inspect(|n| n.notify_one()).is_some()
+    }
+
+    /// Follows a run from start to end.
+    async fn whole(
+        self: Arc<Self>,
+        agent: String,
+        name: String,
+        args: usize,
+        mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        mut w: tokio::net::unix::OwnedWriteHalf,
+    ) {
+        let mut e = Entry {
+            id: self.next.fetch_add(1, Ordering::Relaxed),
+            at: chrono::Utc::now().timestamp_millis(),
+            agent: clean(&agent, 24),
+            target: RUN.into(),
+            // Arguments can be private, so only their number is kept.
+            cmd: clean(&name, 60) + &if args > 0 { format!(" ‹{args} args›") } else { String::new() },
+            status: Status::Run,
+            result: String::new(),
+            ms: 0,
+            session: None,
+            run: None,
+        };
+        let halt = Arc::new(Notify::new());
+        lock(&self.runs).insert(e.id, halt.clone());
+        self.record(&e);
+        let start = Instant::now();
+        let _ = w.write_all(format!("{}\n", e.id).as_bytes()).await;
+        let mut halted = false;
+        let code = loop {
+            tokio::select! {
+                () = halt.notified(), if !halted => {
+                    halted = true;
+                    let _ = w.write_all(b"halt\n").await;
+                }
+                l = lines.next_line() => break match l.ok().flatten().map(|l| serde_json::from_str(&l)) {
+                    Some(Ok(Request::End { code })) => Some(code),
+                    _ => None,
+                },
+            }
+        };
+        lock(&self.runs).remove(&e.id);
+        let steps = lock(&self.history).iter().filter(|x| x.run == Some(e.id)).count();
+        e.ms = start.elapsed().as_millis() as u64;
+        (e.status, e.result) = match code {
+            _ if halted => (Status::Err, format!("stopped after {steps} steps")),
+            Some(0) => (Status::Ok, format!("{steps} steps")),
+            Some(c) => (Status::Err, format!("exit {c} after {steps} steps")),
+            None => (Status::Err, format!("cut off after {steps} steps")),
+        };
+        self.record(&e);
+        self.keep(&e);
     }
 
     async fn watch(
@@ -125,11 +192,15 @@ impl Daemon {
         loop {
             tokio::select! {
                 l = lines.next_line() => match l {
-                    Ok(Some(l)) => if let Ok(Request::Focus { on, light }) = serde_json::from_str(&l) {
-                        self.light.store(light, Ordering::Relaxed);
-                        *lock(&self.focus) = on;
-                        lock(&self.last_picture).clear();
-                        self.fresh.notify_one();
+                    Ok(Some(l)) => match serde_json::from_str(&l) {
+                        Ok(Request::Focus { on, light }) => {
+                            self.light.store(light, Ordering::Relaxed);
+                            *lock(&self.focus) = on;
+                            lock(&self.last_picture).clear();
+                            self.fresh.notify_one();
+                        }
+                        Ok(Request::Halt { run }) => drop(self.halt(run)),
+                        _ => {}
                     },
                     _ => return,
                 },
@@ -184,7 +255,17 @@ impl Daemon {
         r
     }
 
-    async fn run(&self, agent: String, target: String, args: Vec<String>, session: Option<String>) -> Response {
+    async fn run(
+        &self,
+        agent: String,
+        target: String,
+        args: Vec<String>,
+        session: Option<String>,
+        run: Option<u64>,
+    ) -> Response {
+        if run.is_some_and(|r| !lock(&self.runs).contains_key(&r)) {
+            return fail(1, "this run was stopped");
+        }
         let conf: BTreeMap<String, Target> = match config::load() {
             Ok(c) => c,
             Err(e) => return fail(2, &e),
@@ -210,6 +291,7 @@ impl Daemon {
             result: String::new(),
             ms: 0,
             session: session.map(|s| clean(&s, 120)),
+            run,
         };
         self.record(&e);
         let start = Instant::now();
@@ -344,6 +426,7 @@ fn summary(args: &[String], r: &Result<Out, String>) -> (Status, String) {
             let s = match verb {
                 "snap" => format!("{} elements", o.text.lines().filter(|l| l.starts_with('e')).count()),
                 "text" => format!("{} chars", o.text.chars().count()),
+                "rows" => format!("{} rows", o.text.matches(if args.iter().any(|a| a == "--json") { "\"title\":" } else { "\n- " }).count()),
                 "tabs" => format!("{} tabs", o.text.lines().count()),
                 _ => {
                     let first = o.text.split('\n').collect::<Vec<_>>().join(" · ");

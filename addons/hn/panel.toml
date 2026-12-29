@@ -1,0 +1,2 @@
+title = "Hacker News"
+url = "https://hn.algolia.com/?q={q}&dateRange=pastWeek"

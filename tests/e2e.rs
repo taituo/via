@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 const HOME: &str = r#"<title>Koti</title><h1>Kauppa</h1>
 <a href="/two">Toinen sivu</a> <a href="/two" target="_blank">Uusi ikkuna</a>
@@ -29,6 +30,11 @@ fn site() -> u16 {
                 let path = req.split(' ').nth(1).unwrap_or("/").to_string();
                 let body = match path.split('?').next().unwrap() {
                     "/" => HOME.to_string(),
+                    "/list" => {
+                        let item = |n: usize| format!("<li><span>{} €</span><h3><a href='/i/{n}'>Polkupyörä numero {n}</a></h3><i>5 min</i><b>Espoo</b><button>Tallenna</button></li>", 100 + n);
+                        let items: String = (0..6).map(item).collect();
+                        format!("<title>Lista</title><nav><ul>{items}</ul></nav><h2>Ilmoitukset</h2><ul>{items}</ul>")
+                    }
                     "/two" => "<title>Kaksi</title><h1>Kaksi</h1>".into(),
                     _ => format!("<title>Hei</title><p>{path}</p>"),
                 };
@@ -105,6 +111,13 @@ fn drives_a_browser() {
     let found = v.ok("a", &["web", "snap", "toinen"]);
     assert!(found.lines().count() == 2 && found.contains("Toinen sivu"), "{found}");
     assert!(v.ok("a", &["web", "help"]).contains("click REF"));
+
+    // Lists come out as rows, with the price and the age told apart.
+    v.ok("a", &["web", "open", &format!("{url}list")]);
+    let rows = v.ok("a", &["web", "rows"]);
+    assert!(rows.starts_with("# Ilmoitukset\n- Polkupyörä numero 0 · 100 € · 5 min · Espoo <"), "{rows}");
+    assert_eq!(rows.lines().count(), 7, "{rows}");
+    v.ok("a", &["web", "back"]);
 
     // A whole name works like a ref, but only when it means one element.
     assert!(v.err("a", &["web", "click", "Kaksi samaa"]).contains("2 elements are named"));
@@ -235,4 +248,42 @@ fn runs_a_driver_and_serves_mcp() {
     assert!(l[2].contains(r#""isError":false"#) && l[2].contains(r#""text":"n\n7""#), "{out}");
     assert!(l[3].contains(r#""isError":true"#), "{out}");
     assert!(v.ok("a", &["log"]).contains("tester"));
+}
+
+/// A script runs as one unit: its steps are tied to it, and it can be stopped.
+#[test]
+fn runs_and_stops_scripts() {
+    let home = PathBuf::from(format!("/tmp/via-run-{}", std::process::id()));
+    let addon = home.join("addons/demo");
+    std::fs::create_dir_all(&addon).unwrap();
+    let v = Via(home.clone());
+    let (script, db) = (concat!(env!("CARGO_MANIFEST_DIR"), "/drivers/sqlite.py"), home.join("x.db"));
+    v.ok("a", &["add", "db", "--driver", "python3", script, db.to_str().unwrap()]);
+    std::fs::write(addon.join("two.sh"), "set -e\nvia db sql \"select '$1'\"\nvia db tables\n").unwrap();
+    std::fs::write(addon.join("bad.sh"), "via db tables\nexit 3\n").unwrap();
+    std::fs::write(addon.join("slow.sh"), "via db tables\nsleep 30\nvia db tables\n").unwrap();
+    assert!(v.ok("a", &["run", "demo/two", "salaisuus"]).contains("salaisuus"));
+    v.err("a", &["run", "demo/bad"]);
+    v.err("a", &["run", "../x"]);
+    let log = v.ok("a", &["log"]);
+    assert!(log.contains("demo/two ‹1 args›  ✓ 2 steps"), "{log}");
+    assert!(log.contains("exit 3 after 1 steps"), "{log}");
+
+    let start = Instant::now();
+    let halt = std::thread::spawn({
+        let sock = home.join("via.sock");
+        move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+            // Entries are numbered in order: 1-3 the first run, 4-5 the second, 6 this one.
+            s.write_all(b"{\"op\":\"halt\",\"run\":6}\n").unwrap();
+            let mut out = String::new();
+            std::io::Read::read_to_string(&mut s, &mut out).unwrap();
+            out
+        }
+    });
+    v.err("a", &["run", "demo/slow"]);
+    assert!(halt.join().unwrap().contains("ok"));
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(v.ok("a", &["log"]).contains("stopped after 1 steps"));
 }

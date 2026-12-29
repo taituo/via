@@ -72,6 +72,37 @@ via add term --driver python3 drivers/rex.py              # terminals in Rex
 via add db --driver python3 drivers/sqlite.py notes.db    # transactions stay open
 ```
 
+## Panels
+
+`via show` takes a page apart and draws its lists in the terminal, so you never see the
+browser. It finds the lists by their shape and needs no rules for each site:
+
+```sh
+via show https://news.ycombinator.com
+via show https://github.com/trending --on vps --every 600
+```
+
+If most rows have a price, you get the market template with a price chart, otherwise the
+news template. `Enter` reads the page behind a row, `o` opens it in your own browser, `/`
+filters, and `t` moves the panel to the next browser, here or on another host.
+`via web rows` gives agents the same lists as text or `--json`. Pages without lists of
+links, and some unusual ones, come out empty or in odd pieces; `via web text` still works.
+
+## Add-ons
+
+An add-on is a folder in `~/.via/addons`:
+
+| File | Use |
+|---|---|
+| `panel.toml` | `via show NAME [WORDS]`: `title`, `url` with `{q}` for the words, `target`, `every` |
+| `SCRIPT.sh` | `via run NAME/SCRIPT [ARG...]`: plain via commands |
+| `SKILL.md` | tells an agent when to use them |
+
+A script runs as one unit. The overview shows its steps as they happen, and `x` stops it.
+[`addons/`](addons) has examples: `cp -R addons/* ~/.via/addons/`. Scripts run with your
+account's rights, so read them first. Via doesn't learn or choose skills; that is the
+agent's job.
+
 ## Agents
 
 An agent with a shell needs one line in its instructions: "Use `via` for the

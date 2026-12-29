@@ -97,7 +97,79 @@ globalThis.via ||= (() => {
       if (more) out.push(`… ${more} more: snap TEXT to search, or snap --all`);
       return out.join('\n');
     },
-    text() { return spaced(document.body).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim(); },
+    // The page's lists. A list is an element with four or more like children that each hold a link.
+    rows() {
+      const line = s => clean(s, 160), junk = 'nav,footer,[role=navigation],[role=dialog],[role=contentinfo],[aria-hidden=true]';
+      const price = /^(?:(?:[€$£]|EUR|USD)\s?\d[\d\s.,]*|\d[\d\s.,]*\s?(?:€|\$|£|kr|EUR|USD)(?:\s?\/\s?\S+)?)$/i;
+      const time = /^(?:\d{1,2}[:.]\d{2}|\d+\s?(?:s|min|m|t|h|d|pv|vk|kk)|\d+ (?:second|minute|hour|day|week|month|year)s? ago|\d{1,2}\.\d{1,2}\.(?:\d{2,4})?|(?:eilen|tänään|yesterday|today)\b.{0,8})$/i;
+      const seen = e => { if (!visible(e)) return false; const r = e.getBoundingClientRect(); return r.width > 2 && r.height > 2; };
+      const links = [...document.querySelectorAll('a[href]')].filter(a => /^https?:$/.test(a.protocol) && !a.closest(junk));
+      const groups = new Map();
+      for (const a of links) {
+        for (let e = a, d = 0; d < 9 && e.parentElement && e !== document.body; d++, e = e.parentElement) {
+          const p = e.parentElement; let g = groups.get(p);
+          if (g === undefined) {
+            const kids = [...p.children].filter(c => c.tagName === e.tagName && (c.matches('a[href]') || c.querySelector('a[href]')) && c.textContent.trim().length > 15);
+            groups.set(p, g = kids.length >= 4 ? { p, kids } : null);
+          }
+          if (g) break;
+        }
+      }
+      const parse = (e, name) => {
+        const own = e.matches('a[href]') ? [e] : [...e.querySelectorAll('a[href]')];
+        const heads = [...e.querySelectorAll('h1,h2,h3,h4,h5,[role=heading]')].filter(h => line(h.innerText) && line(h.innerText) !== name);
+        const head = heads[0] || own.reduce((a, b) => line(b.innerText).length > line(a?.innerText).length ? b : a, null);
+        const title = line(head?.innerText); if (title.length < 4) return null;
+        const a = head.closest('a[href]') || head.querySelector('a[href]') || own.find(a => a.origin + a.pathname !== location.origin + location.pathname) || own[0];
+        if (!a || !/^https?:$/.test(a.protocol)) return null;
+        const row = { title, url: a.href, price: '', time: '', more: [] };
+        const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+        for (let t; (t = w.nextNode());) {
+          const s = line(t.data).replace(/^[\s•·|,–-]+|[\s•·|,–-]+$/g, ''), p = t.parentElement;
+          if (!s || head.contains(t) || title.includes(s) || p.closest('button,script,style,svg,time[hidden]') || !seen(p)) continue;
+          if (!row.price && price.test(s)) row.price = s;
+          else if (!row.time && time.test(s)) row.time = s;
+          else if (row.more.length < 4 && s.length > 1 && !row.more.includes(s)) row.more.push(clean(s, 80));
+        }
+        return row;
+      };
+      const label = p => {
+        const by = p.getAttribute('aria-label'); if (by) return line(by);
+        for (let e = p, d = 0; e && d < 5; d++, e = e.parentElement) {
+          for (let b = e.previousElementSibling, n = 0; b && n < 4; b = b.previousElementSibling, n++) {
+            const h = b.matches('h1,h2,h3') ? b : b.querySelector('h1,h2,h3');
+            if (h && line(h.innerText) && !b.querySelector('input,select,form') && !h.closest('a') && !h.querySelector('a')) return clean(h.innerText, 60);
+          }
+        }
+        return '';
+      };
+      const used = new Set(), out = [];
+      const add = (at, name, items) => {
+        // In a table, a row with other cells than the first one tells more about the row above it.
+        const cells = items[0].cells?.length, all = [];
+        for (const e of items.filter(seen)) {
+          const r = parse(e, name), up = all.at(-1);
+          if (cells && e.cells.length !== cells && up) {
+            const [first, ...rest] = clean(e.innerText, 200).split(/\s*[|·•]\s*/);
+            up.more.push(...[first, ...rest].filter(s => s && s !== 'hide').slice(0, 4));
+          } else if (r) all.push(r);
+        }
+        const rows = all.filter(r => r && !used.has(r.url) && used.add(r.url)).slice(0, 100);
+        if (rows.length) out.push({ at, name, rows });
+      };
+      const found = [...groups.values()].filter(Boolean)
+        .map(g => ({ ...g, size: g.kids.reduce((n, k) => n + Math.min(k.textContent.trim().length, 200), 0) }))
+        .filter(g => g.size / g.kids.length >= 25).sort((a, b) => b.size - a.size);
+      const kept = [];
+      for (const g of found) if (kept.length < 8 && !kept.some(k => k.p.contains(g.p) || g.p.contains(k.p))) kept.push(g);
+      for (const g of kept) add(g.p, label(g.p), g.kids);
+      // Headlines that are not in any list, such as the main stories of a front page.
+      const lone = links.filter(a => (a.closest('h1,h2,h3,h4') || a.querySelector('h1,h2,h3,h4')) && !kept.some(g => g.p.contains(a)));
+      if (lone.length) add(lone[0], '', lone);
+      out.sort((a, b) => a.at.compareDocumentPosition(b.at) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+      return out.map(({ name, rows }) => ({ name: name || clean(document.title, 60), rows }));
+    },
+    text(main) { return spaced(main && [...document.querySelectorAll('article,main,[role=main]')].filter(visible).sort((a, b) => b.innerText.length - a.innerText.length)[0] || document.body).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim(); },
     point(ref) {
       const e = get(ref); e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       if (!visible(e)) throw `${ref} is not visible`;

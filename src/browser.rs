@@ -16,7 +16,8 @@ pub const VERBS: &str = "\
 open URL [--new]        load a page, in a new tab with --new
 snap [TEXT] [--all]     list headings, links and fields with refs such as e12,
                         or only those that contain TEXT
-text                    print the page's text
+rows [--json]           print the page's lists: news, products, results
+text [--main]           print the page's text, or only its main part
 click REF               click an element
 type REF TEXT [--enter] replace a field's text, or choose an option in a list
                         REF is a ref, or the element's whole name in quotes
@@ -259,8 +260,33 @@ impl Browser {
                 Ok(format!("{} {title:?} {url}\n{list}", t.name).into())
             }
             "text" => {
-                let v = self.page(&self.tab(agent)?, "text()").await?;
+                let v = self.page(&self.tab(agent)?, if flag("--main") { "text(true)" } else { "text()" }).await?;
                 Ok(v.as_str().unwrap_or("").to_string().into())
+            }
+            "rows" => {
+                let t = self.tab(agent)?;
+                // Lists often fill in after the page has loaded, so it waits until they hold still.
+                let (mut last, mut same, end) = (Value::Null, 0, Instant::now() + self.limit.min(Duration::from_secs(8)));
+                while same < 2 && Instant::now() < end {
+                    let now = self.page(&t, "rows()").await?;
+                    let some = now.as_array().is_some_and(|a| !a.is_empty());
+                    same = if some && now == last { same + 1 } else { 0 };
+                    last = now;
+                    sleep(Duration::from_millis(200)).await;
+                }
+                if flag("--json") {
+                    return Ok(last.to_string().into());
+                }
+                let list: Vec<crate::show::Section> = serde_json::from_value(last).map_err(|e| e.to_string())?;
+                let mut s = String::new();
+                for l in &list {
+                    s += &format!("# {}\n", l.name);
+                    for r in &l.rows {
+                        let f = [&r.title, &r.price, &r.time].into_iter().chain(&r.more).filter(|f| !f.is_empty());
+                        s += &format!("- {} <{}>\n", f.cloned().collect::<Vec<_>>().join(" · "), r.url);
+                    }
+                }
+                Ok(if s.is_empty() { "no lists; try text".to_string() } else { s.trim_end().into() }.into())
             }
             "click" => {
                 let r = arg(1, "REF")?;

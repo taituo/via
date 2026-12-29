@@ -6,6 +6,8 @@ mod host;
 mod mcp;
 mod program;
 mod proto;
+mod run;
+mod show;
 mod trace;
 mod ui;
 
@@ -17,7 +19,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
-const RESERVED: &[&str] = &["add", "daemon", "help", "log", "mcp", "pane", "remove", "share", "stop", "targets", "trace", "ui"];
+const RESERVED: &[&str] = &["add", "daemon", "help", "log", "mcp", "pane", "remove", "run", "share", "show", "stop", "targets", "trace", "ui"];
 
 fn help() -> String {
     format!(
@@ -40,6 +42,12 @@ Commands for a browser:
 Commands for via:
   ui [--light]            watch the agents work (also plain via); --light shows
                           the page as text
+  show URL|PANEL [WORDS]  take a page apart and show its lists as a panel:
+      --on TARGET         on this browser (default web); t switches while it runs
+      --every SECONDS     load it again this often
+  run ADDON/SCRIPT [ARG...]
+                          run ~/.via/addons/ADDON/SCRIPT.sh as one unit; x in the
+                          overview stops it
   pane [SIDE] [PERCENT]   open the same view in a Rex pane beside this one
   mcp                     serve the commands over MCP on standard input and output
   targets                 list targets
@@ -82,6 +90,11 @@ fn main() -> ExitCode {
         }
         "mcp" => mcp::serve(),
         "pane" => pane(&args[1..]),
+        "show" => show::run(&args[1..]),
+        "run" => match run::run(&args[1..]) {
+            Ok(c) => return ExitCode::from(c as u8),
+            Err(e) => Err(e),
+        },
         "ui" => ui::run(args.iter().any(|a| a == "--light")),
         "daemon" => tokio::runtime::Runtime::new()
             .map_err(|e| e.to_string())
@@ -120,7 +133,7 @@ fn command(target: &str, args: &[String]) -> ExitCode {
     if args.is_empty() || args[0] == "--help" {
         args = vec!["help".into()];
     }
-    let req = Request::Run { agent: agent(), target: target.into(), args, session: trace::session() };
+    let req = Request::Run { agent: agent(), target: target.into(), args, session: trace::session(), run: std::env::var("VIA_RUN").ok().and_then(|r| r.parse().ok()) };
     let mut r = match connect().and_then(|s| ask(s, &req)) {
         Ok(r) => r,
         Err(e) => {
@@ -142,7 +155,7 @@ fn command(target: &str, args: &[String]) -> ExitCode {
 }
 
 /// Tells agents apart: by name if they gave one, else by their session, else by their Rex pane.
-fn agent() -> String {
+pub fn agent() -> String {
     if let Ok(a) = std::env::var("VIA_AGENT")
         && !a.trim().is_empty()
     {

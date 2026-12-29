@@ -17,18 +17,18 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 const fn rgb(v: u32) -> Color {
     Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
-const NIGHT: Color = rgb(0x070b14);
-const ICE: Color = rgb(0x0d1424);
-const RIDGE: Color = rgb(0x1c2740);
-const FOG: Color = rgb(0x8793ae);
-const SNOW: Color = rgb(0xdce6f5);
-const EMBER: Color = rgb(0xff8a5b);
-const OK: Color = rgb(0x4ade9c);
-const WARN: Color = rgb(0xffc857);
-const CRIT: Color = rgb(0xff5470);
+pub const NIGHT: Color = rgb(0x070b14);
+pub const ICE: Color = rgb(0x0d1424);
+pub const RIDGE: Color = rgb(0x1c2740);
+pub const FOG: Color = rgb(0x8793ae);
+pub const SNOW: Color = rgb(0xdce6f5);
+pub const EMBER: Color = rgb(0xff8a5b);
+pub const OK: Color = rgb(0x4ade9c);
+pub const WARN: Color = rgb(0xffc857);
+pub const CRIT: Color = rgb(0xff5470);
 const SERIES: [Color; 6] =
     [rgb(0x4de1c1), rgb(0x8c9eff), rgb(0xffc857), rgb(0xff6f91), rgb(0x5bc0ff), rgb(0xb8e986)];
-const BLOCKS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+pub const BLOCKS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 const LEFT: [&str; 8] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"];
 
 #[derive(Default)]
@@ -102,6 +102,10 @@ pub fn run(light: bool) -> Result<(), String> {
                 Msg::Daemon(e) => st.event(e),
                 Msg::Gone => end = Some(Err("the daemon stopped".to_string())),
                 Msg::Term(t) => {
+                    let stop = matches!(&t, Term::Key(k) if k.code == KeyCode::Char('x') && k.kind == KeyEventKind::Press);
+                    if let Some(r) = st.run().filter(|r| stop && r.status == Status::Run) {
+                        let _ = crate::send(&mut sock, &Request::Halt { run: r.id });
+                    }
                     let old = (st.focus.clone(), st.light);
                     if st.input(&t) {
                         end = Some(Ok(()));
@@ -158,6 +162,12 @@ impl State {
         }
     }
 
+    /// The run to show: one in progress, or one that ended a moment ago.
+    fn run(&self) -> Option<&Entry> {
+        let fresh = |e: &&Entry| e.status == Status::Run || self.now - e.at - (e.ms as i64) < 8000;
+        self.entries.iter().rev().filter(|e| e.target == RUN).find(fresh)
+    }
+
     fn agent_color(&self, agent: &str) -> Color {
         SERIES[self.seen.iter().position(|a| a == agent).unwrap_or(0) % SERIES.len()]
     }
@@ -208,16 +218,16 @@ impl State {
     }
 }
 
-fn fg(c: Color) -> Style {
+pub fn fg(c: Color) -> Style {
     Style::new().fg(c)
 }
 
-fn bold(c: Color) -> Style {
+pub fn bold(c: Color) -> Style {
     fg(c).add_modifier(Modifier::BOLD)
 }
 
 /// Writes `s` at `x`, cut with `…` to `w` columns. Returns the column after it.
-fn put(b: &mut Buffer, x: u16, y: u16, w: u16, s: &str, st: Style) -> u16 {
+pub fn put(b: &mut Buffer, x: u16, y: u16, w: u16, s: &str, st: Style) -> u16 {
     if w == 0 || !b.area.contains((x, y).into()) {
         return x;
     }
@@ -238,14 +248,14 @@ fn put(b: &mut Buffer, x: u16, y: u16, w: u16, s: &str, st: Style) -> u16 {
     b.set_stringn(x, y, cut, w, st).0
 }
 
-fn put_right(b: &mut Buffer, right: u16, y: u16, s: &str, st: Style) -> u16 {
+pub fn put_right(b: &mut Buffer, right: u16, y: u16, s: &str, st: Style) -> u16 {
     let x = right.saturating_sub(s.width() as u16);
     put(b, x, y, s.width() as u16, s, st);
     x
 }
 
 /// Draws a panel's background and title line, and returns the space inside.
-fn panel(b: &mut Buffer, a: Rect, title: &str, note: &str, lit: bool) -> Rect {
+pub fn panel(b: &mut Buffer, a: Rect, title: &str, note: &str, lit: bool) -> Rect {
     if a.width < 6 || a.height < 2 {
         return Rect::default();
     }
@@ -275,7 +285,18 @@ pub fn draw(b: &mut Buffer, s: &State) {
     ])
     .areas(all);
     header(b, head, s);
-    let keys = " tab agent  f follow  v picture/text  j/k scroll  G newest  q quit";
+    let body = match s.run().filter(|_| body.height >= 18) {
+        Some(r) => {
+            let used = whole(b, body, s, r) + 1;
+            Rect { y: body.y + used, height: body.height - used, ..body }
+        }
+        None => body,
+    };
+    let keys = if s.run().is_some_and(|r| r.status == Status::Run) {
+        " x stop the run  tab agent  f follow  v picture/text  j/k scroll  q quit"
+    } else {
+        " tab agent  f follow  v picture/text  j/k scroll  G newest  q quit"
+    };
     put(b, foot.x, foot.y, foot.width, keys, fg(FOG));
 
     let wide = body.width >= 100;
@@ -470,7 +491,7 @@ fn time(ms: u64) -> String {
 
 fn latency(b: &mut Buffer, a: Rect, s: &State) {
     let i = panel(b, a, "Command Latency", "log ms", false);
-    let done: Vec<&Entry> = s.entries.iter().filter(|e| e.status != Status::Run).collect();
+    let done: Vec<&Entry> = s.entries.iter().filter(|e| e.status != Status::Run && e.target != RUN).collect();
     if i.height < 5 {
         return;
     }
@@ -515,6 +536,36 @@ fn latency(b: &mut Buffer, a: Rect, s: &State) {
     }
 }
 
+/// A script's run and its latest steps. Later steps are not known before the script takes them.
+fn whole(b: &mut Buffer, a: Rect, s: &State, r: &Entry) -> u16 {
+    let steps: Vec<_> = s.entries.iter().filter(|e| e.run == Some(r.id)).collect();
+    let show = steps.len().clamp(1, 5);
+    let a = Rect { height: show as u16 + 1, ..a };
+    let on = r.status == Status::Run;
+    let ms = if on { (s.now - r.at).max(0) as u64 } else { r.ms };
+    let state = if on { format!("{} step {}", spinner(s.now), steps.len()) } else { r.result.clone() };
+    let i = panel(b, a, &r.cmd, &format!("{}  {state}  {}", r.agent, time(ms)), true);
+    for (n, e) in steps.iter().skip(steps.len() - show.min(steps.len())).enumerate() {
+        let y = i.y + n as u16;
+        let (m, c) = mark(e.status, s.now);
+        put(b, i.x, y, 1, m, fg(c));
+        let ms = if e.status == Status::Run { (s.now - e.at).max(0) as u64 } else { e.ms };
+        let r = put_right(b, i.right(), y, &time(ms), fg(FOG));
+        let w = r.saturating_sub(i.x + 4) / 2;
+        put(b, i.x + 2, y, w, &e.cmd, fg(SNOW));
+        put(b, i.x + 3 + w, y, w, &e.result, fg(if e.status == Status::Err { CRIT } else { FOG }));
+    }
+    a.height
+}
+
+fn mark(st: Status, now: i64) -> (&'static str, Color) {
+    match st {
+        Status::Run => (spinner(now), EMBER),
+        Status::Ok => ("✓", OK),
+        Status::Err => ("✖", CRIT),
+    }
+}
+
 fn activity(b: &mut Buffer, a: Rect, s: &State) {
     let note = if s.back > 0 { format!("{} newer ↓", s.back) } else { "○ now".into() };
     let i = panel(b, a, "Activity", &note, false);
@@ -545,13 +596,10 @@ fn activity(b: &mut Buffer, a: Rect, s: &State) {
         put_right(b, r, y, &time(ms), fg(FOG));
         r = r.saturating_sub(8);
         let cw = r.saturating_sub(x) * 2 / 5;
-        put(b, x, y, cw, &e.cmd, fg(SNOW));
+        let cmd = if e.run.is_some() { format!("└ {}", e.cmd) } else { e.cmd.clone() };
+        put(b, x, y, cw, &cmd, if e.target == RUN { bold(SNOW) } else { fg(SNOW) });
         let x = x + cw + 1;
-        let (m, c) = match e.status {
-            Status::Run => (spinner(s.now), EMBER),
-            Status::Ok => ("✓", OK),
-            Status::Err => ("✖", CRIT),
-        };
+        let (m, c) = mark(e.status, s.now);
         let x = put(b, x, y, 1, m, fg(c));
         put(b, x + 1, y, r.saturating_sub(x + 2), &e.result, fg(if e.status == Status::Err { CRIT } else { FOG }));
     }
@@ -572,12 +620,13 @@ mod tests {
                         id,
                         at: 0,
                         agent: format!("agentti-{}", id % 3),
-                        target: "web".into(),
+                        target: if id == 30 { RUN } else { "web" }.into(),
                         cmd: "open https://esimerkki.fi/päälle/日本語".into(),
                         status: [Status::Run, Status::Ok, Status::Err][id as usize % 3],
                         result: "x".repeat(200),
                         ms: id * id * 20,
                         session: Some("codex:x".into()),
+                        run: (id > 30).then_some(30),
                     }));
                 }
                 let a = AgentInfo { name: "agentti-1".into(), tabs: 2, tab: "t2".into(), ..Default::default() };

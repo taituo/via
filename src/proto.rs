@@ -11,7 +11,17 @@ pub enum Request {
         args: Vec<String>,
         #[serde(default)]
         session: Option<String>,
+        /// The run that this command is a step of.
+        #[serde(default)]
+        run: Option<u64>,
     },
+    /// Starts a run, whose steps belong together. The answer is its ID, and later a line if someone
+    /// stops it. The connection stays open until the run ends.
+    Begin { agent: String, name: String, args: usize },
+    /// Sent on a run's connection when its script has ended.
+    End { code: i32 },
+    /// Stops the run with this ID.
+    Halt { run: u64 },
     /// Stream [`Event`]s until the connection closes.
     Watch,
     /// Sent on a watch connection: whose page to show. `None` follows the latest activity.
@@ -58,7 +68,13 @@ pub struct Entry {
     /// The agent's own session as `harness:id`, which leads to its transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// For a step, the entry of the run it belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
 }
+
+/// The target name in a run's own entry. No real target can have it.
+pub const RUN: &str = "run";
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Frame {
