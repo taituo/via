@@ -2,10 +2,11 @@
 """A via driver for terminals in Rex. Each agent has a pane of its own, which you
 can watch and type in, and `read` returns only what is new.
 
-    via add term --driver python3 drivers/rex.py [--host HOST]
+    via add term --driver python3 drivers/rex.py [--host HOST] [--session LABEL] [--wait SECONDS]
     via term open
     via term send "make test"
 """
+import argparse
 import json
 import subprocess
 import sys
@@ -17,10 +18,14 @@ key KEY            press a key such as ctrl+c, up or enter, then read
 read               print what is new since the last read
 screen             print everything in the pane
 close              close the pane"""
-SESSION = "via-term"
 SHELL = ["sh", "-c", 'exec "${SHELL:-sh}" -l']
 
-host = sys.argv[sys.argv.index("--host") + 1] if "--host" in sys.argv else None
+options = argparse.ArgumentParser()
+options.add_argument("--host", help="a Rex host; this machine by default")
+options.add_argument("--session", default="via-term", help="the label of the session that holds the panes")
+options.add_argument("--wait", type=float, default=10, help="the longest wait for output to rest, in seconds")
+options = options.parse_args()
+host = options.host
 panes = {}  # agent -> [block, lines already read]
 
 
@@ -33,9 +38,9 @@ def rex(*args):
 
 def session():
     for s in json.loads(rex("ls", "--json"))["sessions"]:
-        if s.get("label") == SESSION:
+        if s.get("label") == options.session:
             return s["session_id"]
-    return json.loads(rex("new", SESSION, "--json"))["session_id"]
+    return json.loads(rex("new", options.session, "--json"))["session_id"]
 
 
 def capture(block):
@@ -43,8 +48,8 @@ def capture(block):
 
 
 def settle(block):
-    """Waits until the output rests for 0.4 s, for at most 10 s."""
-    end, last, quiet = time.time() + 10, None, 0
+    """Waits until the output rests for 0.4 s, for at most --wait seconds."""
+    end, last, quiet = time.time() + options.wait, None, 0
     while time.time() < end and quiet < 2:
         time.sleep(0.2)
         now = capture(block)

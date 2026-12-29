@@ -62,11 +62,12 @@ pub struct Program {
 }
 
 impl Program {
-    pub async fn start(argv: &[String]) -> Result<Arc<Program>, String> {
+    pub async fn start(argv: &[String], env: &BTreeMap<String, String>) -> Result<Arc<Program>, String> {
         let (bin, args) = argv.split_first().ok_or("the driver has no command")?;
         let err = std::fs::File::create(crate::config::home().join("driver.err")).map_err(|e| e.to_string())?;
         let mut child = Command::new(bin)
             .args(args)
+            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(err)
@@ -189,7 +190,7 @@ macro_rules! each {
 impl Driver {
     pub async fn start(name: &str, t: &crate::config::Target) -> Result<Driver, String> {
         Ok(match &t.driver {
-            Some(argv) => Driver::Program(Program::start(argv).await?),
+            Some(argv) => Driver::Program(Program::start(argv, &t.env).await?),
             None => Driver::Browser(crate::browser::Browser::connect(name, t).await?),
         })
     }

@@ -12,7 +12,7 @@ const HOME: &str = r#"<title>Koti</title><h1>Kauppa</h1>
 <button onclick="alert('moi')">Varoita</button>
 <div style="position:relative"><button>Alla</button><div style="position:absolute;inset:0;background:#fff">peitto</div></div>
 <button style="display:none">Piilossa</button>
-<p><b style="margin-right:9px">Yksi</b><i>kaksi</i><i>kolme</i></p><my-x></my-x><script>customElements.define('my-x',class extends HTMLElement{constructor(){super();
+<p><b style="margin-right:9px">Yksi</b><i>kaksi</i><i>kolme</i></p><button>Kaksi samaa</button><button>Kaksi samaa</button><my-x></my-x><script>customElements.define('my-x',class extends HTMLElement{constructor(){super();
 this.attachShadow({mode:'open'}).innerHTML='<button onclick="this.textContent=\'Varjo ok\'">Varjo</button>'}})
 setTimeout(()=>document.body.append('myöhässä'),900)</script>"#;
 
@@ -105,6 +105,13 @@ fn drives_a_browser() {
     let found = v.ok("a", &["web", "snap", "toinen"]);
     assert!(found.lines().count() == 2 && found.contains("Toinen sivu"), "{found}");
     assert!(v.ok("a", &["web", "help"]).contains("click REF"));
+
+    // A whole name works like a ref, but only when it means one element.
+    assert!(v.err("a", &["web", "click", "Kaksi samaa"]).contains("2 elements are named"));
+    assert!(v.err("a", &["web", "click", "Paina kaikki"]).contains("run via web snap"));
+    v.ok("a", &["web", "type", "nimi", "Aino"]);
+    assert!(v.ok("a", &["web", "snap", "nimi"]).contains("= \"Aino\""));
+    v.ok("a", &["web", "type", "Nimi", ""]);
 
     // Clicks reach the page's own scripts, also inside a shadow root.
     v.ok("a", &["web", "click", &v.find("a", "\"Paina\"")]);

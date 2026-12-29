@@ -19,6 +19,7 @@ snap [TEXT] [--all]     list headings, links and fields with refs such as e12,
 text                    print the page's text
 click REF               click an element
 type REF TEXT [--enter] replace a field's text, or choose an option in a list
+                        REF is a ref, or the element's whole name in quotes
 key KEY                 press Enter, Tab, Escape, ArrowDown, PageDown...
 wait TEXT | MS          wait until the page shows TEXT, or for MS milliseconds
 eval JS                 run JavaScript in the page and print the result
@@ -31,6 +32,8 @@ pub struct Browser {
     cdp: Arc<Cdp>,
     pub version: String,
     name: String,
+    /// How long to wait for a page or a text.
+    limit: Duration,
     agents: Mutex<HashMap<String, Agent>>,
     /// Lets each agent run one command at a time.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -80,6 +83,7 @@ impl Browser {
             cdp,
             version,
             name: name.into(),
+            limit: t.limit(),
             agents: Mutex::default(),
             turns: Mutex::default(),
             _tunnel: link.tunnel,
@@ -206,7 +210,7 @@ impl Browser {
         let _turn = turn.lock().await;
         let mut r = self.verb(agent, args).await;
         if let Err(e) = &mut r
-            && e.starts_with("no element ")
+            && (e.starts_with("no element ") || e.starts_with("no field "))
         {
             e.push_str(&format!("; run via {} snap", self.name));
         }
@@ -238,7 +242,7 @@ impl Browser {
                 if let Some(e) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
                     return Err(format!("{e} at {url}"));
                 }
-                let done = self.settle(&t, Duration::from_secs(15)).await;
+                let done = self.settle(&t, self.limit).await;
                 let (url, title) = self.refresh(agent, &t).await;
                 let slow = if done { "" } else { " (still loading)" };
                 Ok(format!("ok {} {title:?} {url}{slow}", t.name).into())
@@ -325,7 +329,7 @@ impl Browser {
                     return Ok("ok".to_string().into());
                 }
                 let t = self.tab(agent)?;
-                let end = Instant::now() + Duration::from_secs(15);
+                let end = Instant::now() + self.limit;
                 while Instant::now() < end {
                     if self.page(&t, &format!("has({})", json!(what))).await.is_ok_and(|v| v == true) {
                         self.refresh(agent, &t).await;
@@ -336,7 +340,7 @@ impl Browser {
                     }
                     sleep(Duration::from_millis(150)).await;
                 }
-                Err(format!("no {what:?} on the page in 15 s"))
+                Err(format!("no {what:?} on the page in {} s", self.limit.as_secs()))
             }
             "eval" => {
                 let code = args.get(1..).unwrap_or_default().join(" ");

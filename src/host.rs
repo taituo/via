@@ -21,12 +21,26 @@ const FLAGS: &[&str] = &[
     "--no-default-browser-check",
     "--disable-background-networking",
     "--disable-sync",
-    "--window-size=1280,800",
     // Without a desktop, asking for the system's keyring stalls the first page for 25 s, and on a
     // Mac it can open a password prompt. Cookies are protected by the profile folder's mode instead.
     "--password-store=basic",
     "--use-mock-keychain",
 ];
+
+/// Programs to look for in PATH when the target names no browser.
+const NAMES: [&str; 4] = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];
+
+/// The browser's arguments, apart from its profile.
+fn flags(t: &Target) -> Vec<String> {
+    let size = t.size.as_deref().unwrap_or("1280x800").replace('x', ",");
+    let mut f: Vec<String> = FLAGS.iter().map(|f| f.to_string()).collect();
+    f.push(format!("--window-size={size}"));
+    if t.headless {
+        f.push("--headless=new".into());
+    }
+    f.extend(t.args.iter().cloned());
+    f
+}
 
 pub async fn connect(name: &str, t: &Target) -> Result<Link, String> {
     match &t.rex {
@@ -62,14 +76,11 @@ async fn local(name: &str, t: &Target) -> Result<Link, String> {
         None => find_local().ok_or("no Chrome or Chromium found; set browser in ~/.via/config.toml")?,
     };
     let mut cmd = Command::new(&bin);
-    cmd.args(FLAGS).arg(format!("--user-data-dir={}", dir.display()));
-    if t.headless {
-        cmd.arg("--headless=new");
-    }
+    cmd.args(flags(t)).arg(format!("--user-data-dir={}", dir.display())).envs(&t.env);
     cmd.arg("about:blank").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", bin.display()))?;
-    for _ in 0..150 {
+    for _ in 0..t.limit().as_millis() / 100 {
         sleep(Duration::from_millis(100)).await;
         // The file of an earlier run stays until the new browser replaces it.
         let now = read();
@@ -83,7 +94,7 @@ async fn local(name: &str, t: &Target) -> Result<Link, String> {
         }
     }
     let _ = child.kill().await;
-    Err("the browser didn't open its debugging port in 15 s".into())
+    Err(format!("the browser didn't open its debugging port in {} s", t.limit().as_secs()))
 }
 
 fn find_local() -> Option<PathBuf> {
@@ -97,16 +108,13 @@ fn find_local() -> Option<PathBuf> {
         return Some(p.into());
     }
     let path = std::env::var_os("PATH")?;
-    ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+    NAMES
         .iter()
         .find_map(|b| std::env::split_paths(&path).map(|d| d.join(b)).find(|p| p.is_file()))
 }
 
-/// The session on the host that holds the browser's pane, where its owner can see and close it.
-const SESSION: &str = "via";
-
 async fn rex(name: &str, t: &Target, host: &str) -> Result<Link, String> {
-    let session = remote_session(host).await?;
+    let session = remote_session(host, t.session()).await?;
     // The browser listens on the host's loopback only. The path holds a random ID that must match,
     // so neither an old file nor another program that has since taken the port passes for the browser.
     let common = format!(
@@ -121,21 +129,21 @@ if up; then show; exit; fi
 for b in {bins}; do p=$(command -v "$b") && {{ echo "VIA-BIN $p"; exit; }}; done; echo VIA-NONE"#,
         bins = match &t.browser {
             Some(b) => quote(b),
-            None => "google-chrome google-chrome-stable chromium chromium-browser".into(),
+            None => NAMES.join(" "),
         }
     );
     let mut out = remote_sh(host, &session, &probe).await?;
     if let Some(bin) = field(&out, "VIA-BIN ") {
         let run = format!(
-            r#"umask 077; exec {bin} {flags} {head} --user-data-dir="$HOME/.via/profiles/{name}" about:blank"#,
+            r#"umask 077; exec {env} {bin} {flags} --user-data-dir="$HOME/.via/profiles/{name}" about:blank"#,
             bin = quote(&bin),
-            flags = FLAGS.join(" "),
-            head = if t.headless { "--headless=new" } else { "" },
+            env = t.env.iter().fold("env".to_string(), |s, (k, v)| s + " " + &quote(&format!("{k}={v}"))),
+            flags = flags(t).iter().map(|f| quote(f)).collect::<Vec<_>>().join(" "),
         );
         let label = format!("chrome-{name}");
         let args = ["run", "-s", &session, "--label", &label, "--focus=false", "--json", "--", "sh", "-c", &run];
         rex_cmd(host, &args).await?;
-        let wait = format!("{common}for i in $(seq 75); do up && {{ show; exit; }}; sleep 0.2; done; echo VIA-SLOW");
+        let wait = format!("{common}for i in $(seq {}); do up && {{ show; exit; }}; sleep 0.2; done; echo VIA-SLOW", t.limit().as_secs() * 5);
         out = remote_sh(host, &session, &wait).await?;
     }
     let Some(up) = field(&out, "VIA-UP ") else {
@@ -144,7 +152,7 @@ for b in {bins}; do p=$(command -v "$b") && {{ echo "VIA-BIN $p"; exit; }}; done
         } else if out.contains("VIA-NOCURL") {
             format!("{host} needs curl")
         } else if out.contains("VIA-SLOW") {
-            format!("the browser on {host} didn't start in 15 s; see its Rex session {SESSION:?}")
+            format!("the browser on {host} didn't start in {} s; see its Rex session {:?}", t.limit().as_secs(), t.session())
         } else {
             format!("unexpected answer from {host}: {}", out.trim())
         });
@@ -204,21 +212,21 @@ async fn rex_cmd(host: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-async fn remote_session(host: &str) -> Result<String, String> {
+async fn remote_session(host: &str, label: &str) -> Result<String, String> {
     let list: Value = serde_json::from_str(&rex_cmd(host, &["ls", "--json"]).await?).map_err(|e| e.to_string())?;
     let rows = list.as_array().or_else(|| list["sessions"].as_array());
-    let found = rows.into_iter().flatten().find(|s| s["label"] == SESSION);
+    let found = rows.into_iter().flatten().find(|s| s["label"] == label);
     if let Some(id) = found.and_then(|s| s["session_id"].as_str()) {
         return Ok(id.into());
     }
-    let made = rex_cmd(host, &["new", SESSION, "--json"]).await?;
+    let made = rex_cmd(host, &["new", label, "--json"]).await?;
     let made: Value = serde_json::from_str(&made).map_err(|e| e.to_string())?;
     made["session_id"].as_str().map(Into::into).ok_or("rex made no session".into())
 }
 
 /// Makes the folder for the shared socket on the host, private to its owner, and returns via's session there.
 pub async fn prepare_share(host: &str) -> Result<String, String> {
-    let session = remote_session(host).await?;
+    let session = remote_session(host, config::SESSION).await?;
     let out = remote_sh(host, &session, r#"umask 077; mkdir -p "$HOME/.via" && chmod 700 "$HOME/.via" && echo VIA-OK"#).await?;
     if out.contains("VIA-OK") { Ok(session) } else { Err(format!("{host}: {}", out.trim())) }
 }

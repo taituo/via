@@ -35,13 +35,32 @@ young, and commands may still change.
 ```sh
 via add vps --rex rex.example.ts.net   # headless, on a Rex host
 via add show --headed                  # with a window, here
+via add desk --rex rex.example.ts.net --headed --env DISPLAY=:1   # on the host's desktop
 ```
+
+`via help` lists the options for size, timeout, session, browser and arguments.
+They are stored in `~/.via/config.toml`.
 
 A browser on a Rex host runs in a pane of the host's `via` session. Its
 debugging port listens on the host's loopback only, and `rex forward` carries it
 to a Unix socket here. The host needs Chrome or Chromium, and curl.
 
-`via share HOST` does the reverse: agents on the host use this machine's browsers.
+Via also runs on the host itself, with browsers of its own. `via share HOST` is for
+the other direction: agents on the host reach this machine's browsers with
+`VIA_SOCK=~/.via/shared.sock via web open example.com`.
+
+## Scripts
+
+`click` and `type` take an element's whole name as well as a ref. Refs change when a
+page loads again, but names seldom do, so a script can be saved and run anywhere:
+
+```sh
+via web open https://en.wikipedia.org
+via web type "Search Wikipedia" "$1" --enter
+via web text
+```
+
+If several elements have the name, via lists their refs instead of guessing.
 
 ## Anything else
 

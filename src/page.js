@@ -39,10 +39,22 @@ globalThis.via ||= (() => {
     if (e.disabled || e.getAttribute('aria-disabled') === 'true') s.push('disabled');
     return s.length ? ' ' + s.join(' ') : '';
   };
-  const get = ref => {
-    const n = /^e(\d+)$/.exec(ref); const e = n && refs[n[1] - 1]?.deref();
-    if (!e || !e.isConnected) throw `no element ${ref} on this page`;
-    return e;
+  // An element by its ref, or by its name when exactly one visible element has it. Never a guess.
+  const get = (ref, field) => {
+    const n = /^e(\d+)$/.exec(ref);
+    if (n) {
+      const e = refs[n[1] - 1]?.deref();
+      if (!e || !e.isConnected) throw `no element ${ref} on this page`;
+      return e;
+    }
+    const want = clean(ref).toLowerCase(), typed = e => e.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName) && role(e) !== 'button';
+    let all = [...walk(document)].filter(e => visible(e) && name(e).toLowerCase() === want && (!field || typed(e)));
+    if (all.length > 1) { const act = all.filter(e => role(e) !== 'heading'); if (act.length) all = act; }
+    // Links to one place are the same choice.
+    if (all.length > 1 && !(all[0].href && all.every(e => e.href === all[0].href)))
+      throw `${all.length} elements are named ${JSON.stringify(ref)}; use a ref: ` + all.slice(0, 8).map(e => `${id(e)} ${role(e)}`).join(', ') + (all.length > 8 ? ', …' : '');
+    if (!all.length) throw `no ${field ? 'field' : 'element'} named ${JSON.stringify(ref)} on this page`;
+    return all[0];
   };
   // innerText joins words that only the page's styles set apart, so spaces go where the eye sees them.
   const spaced = body => {
@@ -92,7 +104,7 @@ globalThis.via ||= (() => {
       return [x, y];
     },
     fill(ref, text) {
-      const e = get(ref);
+      const e = get(ref, true);
       if (e.disabled || e.readOnly) throw `${ref} can't be edited`;
       if (e.tagName === 'SELECT') {
         const o = [...e.options].find(o => clean(o.text) === text || o.value === text);

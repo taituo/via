@@ -18,7 +18,34 @@ pub struct Target {
     /// A program that drives something else than a browser. See docs/DRIVERS.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<Vec<String>>,
+    /// The browser window's width and height, as in 1280x800.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    /// More command line arguments for the browser.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// The label of the Rex session that holds a remote browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Seconds to wait for the browser to start, a page to load, or a text to appear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    /// Environment variables for the browser or driver, such as DISPLAY.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
+
+impl Target {
+    pub fn limit(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.timeout.unwrap_or(15))
+    }
+    pub fn session(&self) -> &str {
+        self.session.as_deref().unwrap_or(SESSION)
+    }
+}
+
+/// The Rex session on a host that holds via's panes and tunnels, unless the target names another.
+pub const SESSION: &str = "via";
 
 fn yes() -> bool {
     true
@@ -26,7 +53,17 @@ fn yes() -> bool {
 
 impl Default for Target {
     fn default() -> Self {
-        Target { rex: None, headless: true, browser: None, driver: None }
+        Target {
+            rex: None,
+            headless: true,
+            browser: None,
+            driver: None,
+            size: None,
+            args: vec![],
+            session: None,
+            timeout: None,
+            env: BTreeMap::new(),
+        }
     }
 }
 

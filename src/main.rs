@@ -40,11 +40,18 @@ Commands for a browser:
 Commands for via:
   ui [--light]            watch the agents work (also plain via); --light shows
                           the page as text
-  pane [right|below]      open the same view in a Rex pane beside this one
+  pane [SIDE] [PERCENT]   open the same view in a Rex pane beside this one
   mcp                     serve the commands over MCP on standard input and output
   targets                 list targets
-  add NAME [--rex HOST] [--headed] [--browser PATH]
-                          add a browser, here or on a Rex host
+  add NAME [OPTION...]    add a browser, here or on a Rex host:
+      --rex HOST          run it on this Rex host
+      --session LABEL     in this Rex session there (default via)
+      --headed            with a window
+      --size WxH          window size (default 1280x800)
+      --timeout SECONDS   longest wait for a start, a page or a text (default 15)
+      --browser PATH      this browser instead of the first one found
+      --arg ARG           one more argument for the browser; repeatable
+      --env NAME=VALUE    a variable such as DISPLAY=:1; repeatable
   add NAME --driver PROGRAM [ARG...]
                           add anything else, driven by a program
   remove NAME             take a target off the list
@@ -158,6 +165,9 @@ pub fn connect() -> Result<UnixStream, String> {
     if let Ok(s) = UnixStream::connect(&path) {
         return Ok(s);
     }
+    if std::env::var_os("VIA_SOCK").is_some() {
+        return Err(format!("nothing answers at {}; is via share running?", path.display()));
+    }
     config::prepare().map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let err = std::fs::File::create(config::home().join("daemon.err")).map_err(|e| e.to_string())?;
@@ -214,6 +224,22 @@ fn add(args: &[String]) -> Result<(), String> {
             "--rex" => t.rex = Some(value()?).filter(|h| !h.starts_with('-')),
             "--browser" => t.browser = Some(value()?),
             "--headed" => t.headless = false,
+            "--size" => {
+                let v = value()?;
+                let ok = v.split_once('x').is_some_and(|(w, h)| [w, h].iter().all(|n| n.parse::<u32>().is_ok_and(|n| n > 0)));
+                t.size = Some(v).filter(|_| ok);
+                if !ok {
+                    return Err("--size needs WIDTHxHEIGHT, such as 1280x800".into());
+                }
+            }
+            "--arg" => t.args.push(value()?),
+            "--session" => t.session = Some(value()?),
+            "--timeout" => t.timeout = Some(value()?.parse().ok().filter(|n| (1..=600).contains(n)).ok_or("--timeout needs 1 to 600 seconds")?),
+            "--env" => {
+                let v = value()?;
+                let (k, v) = v.split_once('=').filter(|(k, _)| !k.is_empty()).ok_or("--env needs NAME=VALUE")?;
+                t.env.insert(k.into(), v.into());
+            }
             "--driver" => {
                 // The rest of the line is the program and its arguments. The daemon runs elsewhere, so
                 // paths are made absolute.
@@ -230,7 +256,7 @@ fn add(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("unexpected {a:?}")),
         }
     }
-    let name = name.ok_or("usage: via add NAME [--rex HOST] [--headed] [--browser PATH]")?;
+    let name = name.ok_or("usage: via add NAME [OPTION...]; see via help")?;
     if !config::valid_name(&name) || RESERVED.contains(&name.as_str()) {
         return Err(format!("{name:?} can't be a target name; use a-z, 0-9 and -"));
     }
@@ -246,9 +272,10 @@ fn add(args: &[String]) -> Result<(), String> {
 fn pane(args: &[String]) -> Result<(), String> {
     let block = std::env::var("REX_BLOCK").map_err(|_| "this is not a Rex pane; use via ui")?;
     let side = args.first().map_or("right", String::as_str);
+    let ratio = args.get(1).map_or("60", String::as_str);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let e = Command::new("rex")
-        .args(["split", "-b", &block, "--split", side, "--ratio", "60", "--label", "via", "--focus=false", "--"])
+        .args(["split", "-b", &block, "--split", side, "--ratio", ratio, "--label", "via", "--focus=false", "--"])
         .arg(exe)
         .arg("ui")
         .exec();
@@ -284,11 +311,11 @@ fn share(args: &[String]) -> Result<(), String> {
     drop(connect()?);
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let session = rt.block_on(host::prepare_share(host))?;
-    eprintln!("agents on {host} can now run: via web open example.com");
+    eprintln!("agents on {host} can now run: VIA_SOCK=~/.via/shared.sock via web open example.com");
     eprintln!("they control every browser of this daemon until you press Ctrl-C");
     let e = Command::new("rex")
         .args(["-S", host, "forward", "new", "--session", &session, "-R"])
-        .arg(format!("~/.via/via.sock:{}", config::socket().display()))
+        .arg(format!("~/.via/shared.sock:{}", config::socket().display()))
         .exec();
     Err(format!("rex: {e}"))
 }
