@@ -36,7 +36,6 @@ pub struct Browser {
     /// How long to wait for a page or a text.
     limit: Duration,
     agents: Mutex<HashMap<String, Agent>>,
-    /// Lets each agent run one command at a time.
     /// Tabs on which an agent acts right now. Input at other times comes from a person.
     acting: Mutex<HashSet<String>>,
     /// When a person last used an agent's page, until the agent has looked at it again.
@@ -44,6 +43,11 @@ pub struct Browser {
     hold: Duration,
     /// Tabs that were open from the start and have been given out.
     claimed: Mutex<HashSet<String>>,
+    /// Held while a tab is made, so that no other agent takes it for an unused one.
+    making: tokio::sync::Mutex<()>,
+    /// Tabs that are on their way to another page, which the browser has yet to show.
+    leaving: Mutex<HashSet<String>>,
+    /// Lets each agent run one command at a time.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The tab that sends pictures of itself, and its latest one.
     cast: Mutex<Option<Cast>>,
@@ -118,6 +122,8 @@ impl Browser {
             hands: Mutex::default(),
             hold: t.hold(),
             claimed: Mutex::default(),
+            making: Default::default(),
+            leaving: Mutex::default(),
             turns: Mutex::default(),
             cast: Mutex::default(),
             fresh,
@@ -156,6 +162,7 @@ impl Browser {
     }
 
     async fn new_tab(&self, agent: &str) -> Res<Tab> {
+        let _making = self.making.lock().await;
         // A new browser has an empty window, which would otherwise stay in a person's way.
         let v = self.cdp.call("", "Target.getTargets", json!({})).await?;
         for i in v["targetInfos"].as_array().into_iter().flatten() {
@@ -233,8 +240,10 @@ impl Browser {
     async fn settle(&self, t: &Tab, max: Duration) -> bool {
         let end = Instant::now() + max;
         while Instant::now() < end && self.cdp.alive() {
-            // This fails while the page is being replaced.
-            if let Ok(v) = self.js(t, "document.readyState".into(), false).await
+            // Until the new page arrives, the old one still answers, and says that it is complete.
+            // Asking fails while the page is being replaced.
+            if !lock(&self.leaving).contains(&t.target)
+                && let Ok(v) = self.js(t, "document.readyState".into(), false).await
                 && v == "complete"
             {
                 return true;
@@ -557,6 +566,7 @@ impl Browser {
     }
 
     fn forget(&self, target: &str) {
+        lock(&self.leaving).remove(target);
         for a in lock(&self.agents).values_mut() {
             if let Some(i) = a.tabs.iter().position(|t| t.target == target) {
                 a.tabs.remove(i);
@@ -694,6 +704,15 @@ async fn listen(b: std::sync::Weak<Browser>, mut events: mpsc::UnboundedReceiver
                     tokio::spawn(async move { b.adopt(&owner, &id).await.map(drop) });
                 }
             }
+            // A tab's main frame has the same ID as the tab.
+            "Page.frameStartedLoading" => {
+                let id = p["frameId"].as_str().unwrap_or("");
+                if lock(&b.agents).values().any(|a| a.tabs.iter().any(|t| t.target == id)) {
+                    lock(&b.leaving).insert(id.into());
+                }
+            }
+            "Page.frameNavigated" => drop(lock(&b.leaving).remove(p["frame"]["id"].as_str().unwrap_or(""))),
+            "Page.frameStoppedLoading" => drop(lock(&b.leaving).remove(p["frameId"].as_str().unwrap_or(""))),
             "Target.targetDestroyed" => b.forget(p["targetId"].as_str().unwrap_or("")),
             _ => {}
         }

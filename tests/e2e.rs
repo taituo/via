@@ -1,4 +1,5 @@
 //! Drives a real browser against a small local site. Skipped when there is no Chrome.
+//! VIA_TEST_BROWSER names another browser to test with.
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -6,7 +7,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const HOME: &str = r#"<title>Koti</title><h1>Kauppa</h1>
-<a href="/two">Toinen sivu</a> <a href="/two" target="_blank">Uusi ikkuna</a>
+<a href="/two">Toinen sivu</a> <a href="/two" target="_blank">Uusi ikkuna</a> <a href="/slow">Hidas sivu</a>
 <form action="/hello"><label>Nimi <input name="q"></label><label>Salasana <input type="password" name="p"></label>
 <select name="s" aria-label="Koko"><option>Pieni<option>Suuri</select><button>Lähetä</button></form>
 <button id="b" onclick="this.textContent='Painettu'">Paina</button>
@@ -34,6 +35,10 @@ fn site() -> u16 {
                         let item = |n: usize| format!("<li><span>{} €</span><h3><a href='/i/{n}'>Polkupyörä numero {n}</a></h3><i>5 min</i><b>Espoo</b><button>Tallenna</button></li>", 100 + n);
                         let items: String = (0..6).map(item).collect();
                         format!("<title>Lista</title><nav><ul>{items}</ul></nav><h2>Ilmoitukset</h2><ul>{items}</ul>")
+                    }
+                    "/slow" => {
+                        std::thread::sleep(Duration::from_millis(700));
+                        "<title>Hidas</title><h1>Perillä</h1>".into()
                     }
                     "/two" => "<title>Kaksi</title><h1>Kaksi</h1>".into(),
                     _ => format!("<title>Hei</title><p>{path}</p>"),
@@ -93,6 +98,9 @@ fn drives_a_browser() {
     let home = PathBuf::from(format!("/tmp/via-test-{}", std::process::id()));
     let v = Via(home.clone());
     let url = format!("http://127.0.0.1:{}/", site());
+    if let Ok(b) = std::env::var("VIA_TEST_BROWSER") {
+        v.ok("a", &["add", "web", "--browser", &b]);
+    }
     let (c, s) = v.run("a", &["web", "open", &url]);
     if s.contains("no Chrome or Chromium found") {
         eprintln!("skipped: {s}");
@@ -113,6 +121,25 @@ fn drives_a_browser() {
     let found = v.ok("a", &["web", "snap", "toinen"]);
     assert!(found.lines().count() == 2 && found.contains("Toinen sivu"), "{found}");
     assert!(v.ok("a", &["web", "help"]).contains("click REF"));
+
+    // A click waits for the page that it leads to, also when the server is slow.
+    let r = v.ok("a", &["web", "click", "Hidas sivu"]);
+    assert!(r.starts_with("ok nav \"Hidas\""), "{r}");
+    assert!(v.ok("a", &["web", "back"]).starts_with("ok nav \"Koti\""));
+
+    // Agents that start at the same time each get a tab of their own.
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (v, url) = (&v, &url);
+            s.spawn(move || {
+                let (who, page) = (format!("many{i}"), format!("{url}page{i}"));
+                let r = v.ok(&who, &["web", "open", &page]);
+                assert!(r.ends_with(&page), "{r}");
+                assert!(v.ok(&who, &["web", "text"]).contains(&format!("/page{i}")));
+                v.ok(&who, &["web", "close"]);
+            });
+        }
+    });
 
     // Lists come out as rows, with the price and the age told apart.
     v.ok("a", &["web", "open", &format!("{url}list")]);
